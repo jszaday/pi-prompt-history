@@ -1,0 +1,522 @@
+/**
+ * prompt-history
+ *
+ * A shell-like, shared prompt history for Pi.
+ *
+ * - Ctrl+R / Ctrl+S open an fzf-style fuzzy search over every user prompt from
+ *   every session under the active session directory (merged across projects).
+ * - Up / Ctrl+P and Down / Ctrl+N move within the prompt box line-by-line;
+ *   going past the first/last line moves to the previous/next history prompt.
+ * - The search overlay supports full Emacs editing keys:
+ *     C-a C-e C-b C-f C-h C-d C-u C-k C-w C-y, C-g/Esc cancel, Enter accept.
+ *
+ * The editor's own in-memory history is seeded from the merged store on
+ * session start, and newly submitted prompts are added back into the store.
+ */
+
+import { CustomEditor, type ExtensionAPI, type ExtensionContext, type KeybindingsManager, type Theme } from "@earendil-works/pi-coding-agent";
+import { CURSOR_MARKER, decodeKittyPrintable, fuzzyFilter, matchesKey, truncateToWidth, visibleWidth, type EditorTheme, type Focusable, type TUI } from "@earendil-works/pi-tui";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+
+type SearchDirection = "reverse" | "forward";
+
+interface HistoryEntry {
+  text: string;
+  timestamp: number;
+}
+
+const MAX_HISTORY = 10_000;
+
+/** Global, merged prompt history, most-recent-last internally. */
+class PromptHistoryStore {
+  private byText = new Map<string, HistoryEntry>();
+  private ascending: HistoryEntry[] = [];
+
+  add(text: string, timestamp: number = Date.now()): void {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+
+    const existing = this.byText.get(trimmed);
+    if (existing) {
+      existing.timestamp = Math.max(existing.timestamp, timestamp);
+    } else {
+      const entry: HistoryEntry = { text: trimmed, timestamp };
+      this.byText.set(trimmed, entry);
+      this.ascending.push(entry);
+    }
+
+    this.ascending.sort((a, b) => a.timestamp - b.timestamp);
+    while (this.ascending.length > MAX_HISTORY) {
+      const oldest = this.ascending.shift()!;
+      this.byText.delete(oldest.text);
+    }
+  }
+
+  /** Newest → oldest (for display and navigation). */
+  entriesDescending(): HistoryEntry[] {
+    return [...this.ascending].reverse();
+  }
+}
+
+function extractText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .filter(
+        (block): block is { type: "text"; text: string } =>
+          !!block && (block as { type?: string }).type === "text" && typeof (block as { text?: unknown }).text === "string",
+      )
+      .map((block) => block.text)
+      .join("\n");
+  }
+  return "";
+}
+
+function extractUserPrompt(entry: unknown): { text: string; timestamp: number } | undefined {
+  const e = entry as { type?: string; timestamp?: string; message?: { role?: string; content?: unknown; timestamp?: number } };
+  if (!e || e.type !== "message") return undefined;
+  if (!e.message || e.message.role !== "user") return undefined;
+
+  const text = extractText(e.message.content).trim();
+  if (!text) return undefined;
+
+  let timestamp = typeof e.timestamp === "string" ? Date.parse(e.timestamp) : 0;
+  if (!Number.isFinite(timestamp) || timestamp <= 0) {
+    timestamp = typeof e.message.timestamp === "number" ? e.message.timestamp : 0;
+  }
+  return { text, timestamp: Number.isFinite(timestamp) && timestamp > 0 ? timestamp : 0 };
+}
+
+function collectSessionFiles(dir: string): string[] {
+  const out: string[] = [];
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const entry of entries) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...collectSessionFiles(full));
+    } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+function buildStore(sessionDir: string): PromptHistoryStore {
+  const store = new PromptHistoryStore();
+  for (const file of collectSessionFiles(sessionDir)) {
+    try {
+      const content = readFileSync(file, "utf8");
+      for (const line of content.split("\n")) {
+        if (!line.trim()) continue;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        const prompt = extractUserPrompt(parsed);
+        if (prompt) store.add(prompt.text, prompt.timestamp);
+      }
+    } catch {
+      // Skip unreadable/removed session files.
+    }
+  }
+  return store;
+}
+
+class HistorySearchComponent implements Focusable {
+  focused = false;
+
+  private query = "";
+  private cursor = 0;
+  private selected = 0;
+  private killBuffer = "";
+  private readonly baseEntries: HistoryEntry[];
+  private filtered: HistoryEntry[];
+
+  constructor(
+    private readonly theme: Theme,
+    private readonly tui: TUI,
+    store: PromptHistoryStore,
+    private readonly direction: SearchDirection,
+    private readonly draft: string,
+    private readonly commit: (text: string) => void,
+    private readonly done: (result: string | undefined) => void,
+  ) {
+    this.baseEntries = store.entriesDescending();
+    this.filtered = this.baseEntries;
+  }
+
+  handleInput(data: string): void {
+    if (matchesKey(data, "escape") || matchesKey(data, "ctrl+g") || matchesKey(data, "ctrl+c")) {
+      this.commit(this.draft);
+      this.done(undefined);
+      return;
+    }
+
+    if (matchesKey(data, "enter") || matchesKey(data, "return")) {
+      const entry = this.filtered[this.selected];
+      if (entry) {
+        this.commit(entry.text);
+        this.done(entry.text);
+      } else {
+        this.commit(this.draft);
+        this.done(undefined);
+      }
+      return;
+    }
+
+    if (matchesKey(data, "up") || matchesKey(data, "ctrl+p")) {
+      this.moveSelection(-1, false);
+      return;
+    }
+    if (matchesKey(data, "down") || matchesKey(data, "ctrl+n") || matchesKey(data, "tab")) {
+      this.moveSelection(1, false);
+      return;
+    }
+    // Readline-style: C-r continues toward older matches, C-s toward newer.
+    if (matchesKey(data, "ctrl+r")) {
+      this.moveSelection(1, true);
+      return;
+    }
+    if (matchesKey(data, "ctrl+s")) {
+      this.moveSelection(-1, true);
+      return;
+    }
+
+    if (matchesKey(data, "ctrl+a") || matchesKey(data, "home")) {
+      this.cursor = 0;
+      this.requestRender();
+      return;
+    }
+    if (matchesKey(data, "ctrl+e") || matchesKey(data, "end")) {
+      this.cursor = this.query.length;
+      this.requestRender();
+      return;
+    }
+    if (matchesKey(data, "ctrl+b") || matchesKey(data, "left")) {
+      this.cursor = Math.max(0, this.cursor - 1);
+      this.requestRender();
+      return;
+    }
+    if (matchesKey(data, "ctrl+f") || matchesKey(data, "right")) {
+      this.cursor = Math.min(this.query.length, this.cursor + 1);
+      this.requestRender();
+      return;
+    }
+    if (matchesKey(data, "ctrl+h") || matchesKey(data, "backspace")) {
+      if (this.cursor > 0) {
+        this.query = this.query.slice(0, this.cursor - 1) + this.query.slice(this.cursor);
+        this.cursor--;
+        this.afterQueryChange();
+      }
+      return;
+    }
+    if (matchesKey(data, "ctrl+d") || matchesKey(data, "delete")) {
+      if (this.cursor < this.query.length) {
+        this.query = this.query.slice(0, this.cursor) + this.query.slice(this.cursor + 1);
+        this.afterQueryChange();
+      }
+      return;
+    }
+    if (matchesKey(data, "ctrl+u")) {
+      this.killBuffer = this.query.slice(0, this.cursor);
+      this.query = this.query.slice(this.cursor);
+      this.cursor = 0;
+      this.afterQueryChange();
+      return;
+    }
+    if (matchesKey(data, "ctrl+k")) {
+      this.killBuffer = this.query.slice(this.cursor);
+      this.query = this.query.slice(0, this.cursor);
+      this.afterQueryChange();
+      return;
+    }
+    if (matchesKey(data, "ctrl+w") || matchesKey(data, "alt+backspace")) {
+      this.killWordBackward();
+      return;
+    }
+    if (matchesKey(data, "ctrl+y")) {
+      this.insertText(this.killBuffer);
+      return;
+    }
+
+    const printable = this.decodePrintable(data);
+    if (printable !== undefined) {
+      this.insertText(printable);
+      return;
+    }
+
+    this.requestRender();
+  }
+
+  private decodePrintable(data: string): string | undefined {
+    const kitty = decodeKittyPrintable(data);
+    if (kitty !== undefined) return kitty;
+    if (data.length === 1) {
+      const code = data.charCodeAt(0);
+      if (code >= 32 && code !== 127) return data;
+    }
+    return undefined;
+  }
+
+  private insertText(text: string): void {
+    if (!text) return;
+    this.query = this.query.slice(0, this.cursor) + text + this.query.slice(this.cursor);
+    this.cursor += text.length;
+    this.afterQueryChange();
+  }
+
+  private killWordBackward(): void {
+    const before = this.query.slice(0, this.cursor);
+    const after = this.query.slice(this.cursor);
+    const trimmed = before.replace(/\s+$/, "");
+    const wordMatch = trimmed.match(/\S+$/);
+    const start = wordMatch ? trimmed.length - wordMatch[0].length : 0;
+    this.killBuffer = before.slice(start);
+    this.query = before.slice(0, start) + after;
+    this.cursor = start;
+    this.afterQueryChange();
+  }
+
+  private afterQueryChange(): void {
+    this.selected = 0;
+    this.updateFilter();
+    this.requestRender();
+  }
+
+  private updateFilter(): void {
+    const q = this.query;
+    if (!q.trim()) {
+      this.filtered = this.baseEntries;
+    } else {
+      this.filtered = fuzzyFilter(this.baseEntries, q, (entry) => entry.text);
+    }
+    this.selected = this.filtered.length === 0 ? 0 : Math.min(this.selected, this.filtered.length - 1);
+  }
+
+  private moveSelection(delta: number, wrap: boolean): void {
+    if (this.filtered.length === 0) {
+      this.requestRender();
+      return;
+    }
+    let next = this.selected + delta;
+    if (wrap) {
+      next = (next + this.filtered.length) % this.filtered.length;
+    } else {
+      next = Math.max(0, Math.min(this.filtered.length - 1, next));
+    }
+    this.selected = next;
+    this.requestRender();
+  }
+
+  private requestRender(): void {
+    this.tui.requestRender();
+  }
+
+  render(width: number): string[] {
+    const th = this.theme;
+    const innerW = Math.max(1, width - 2);
+    const rows = Math.max(5, Math.floor(this.tui.terminal.rows * 0.4));
+    const listMax = Math.max(1, rows - 5);
+
+    const lines: string[] = [];
+    const pad = (s: string) => s + " ".repeat(Math.max(0, innerW - visibleWidth(s)));
+    const row = (content: string) => th.fg("border", "│") + pad(content) + th.fg("border", "│");
+
+    lines.push(th.fg("border", "╭" + "─".repeat(innerW) + "╮"));
+
+    const directionTag = this.direction === "reverse" ? "reverse" : "forward";
+    const queryLine =
+      " " +
+      th.fg("dim", `(${directionTag})`) +
+      " " +
+      th.fg("accent", ">") +
+      " " +
+      this.renderQuery();
+    lines.push(row(queryLine));
+
+    lines.push(th.fg("border", "├" + "─".repeat(innerW) + "┤"));
+
+    const count = this.filtered.length;
+    if (count === 0) {
+      lines.push(row(" " + th.fg("muted", "no matches")));
+    } else {
+      const visible = Math.min(listMax, count);
+      let start = this.selected - Math.floor(visible / 2);
+      start = Math.max(0, Math.min(start, count - visible));
+      for (let i = 0; i < visible; i++) {
+        const entry = this.filtered[start + i]!;
+        const isSelected = start + i === this.selected;
+        const prefix = isSelected ? th.fg("accent", "❯ ") : "  ";
+        const maxText = innerW - 3;
+        const text = truncateToWidth(entry.text.replace(/\n/g, " "), maxText, "…");
+        const body = isSelected ? th.bg("selectedBg", th.fg("text", text)) : th.fg("text", text);
+        lines.push(row(" " + prefix + body));
+      }
+    }
+
+    lines.push(
+      row(
+        " " +
+          th.fg(
+            "dim",
+            truncateToWidth("enter accept · esc/c-g cancel · c-n/p/↑/↓ move · c-r/c-s older/newer · c-a/e/b/f/h/d/u/k/w/y edit", innerW, "…"),
+          ),
+      ),
+    );
+
+    lines.push(th.fg("border", "╰" + "─".repeat(innerW) + "╯"));
+
+    return lines;
+  }
+
+  private renderQuery(): string {
+    const before = this.query.slice(0, this.cursor);
+    const at = this.query[this.cursor] ?? " ";
+    const after = this.query.slice(this.cursor + 1);
+    const marker = this.focused ? CURSOR_MARKER : "";
+    return `${before}${marker}\x1b[7m${at}\x1b[27m${after}`;
+  }
+
+  invalidate(): void {}
+
+  dispose(): void {}
+}
+
+class PromptHistoryEditor extends CustomEditor {
+  onSearch?: (direction: SearchDirection) => void;
+
+  // -1 = not browsing; 0 = newest entry, 1 = older, and so on.
+  // Unique names: the base Editor already has private `historyIndex`/
+  // `historyDraft` fields, and sharing those names would clobber our state.
+  private promptHistoryIndex = -1;
+  private promptHistoryDraft = "";
+
+  constructor(
+    tui: TUI,
+    theme: EditorTheme,
+    keybindings: KeybindingsManager,
+    private readonly store: PromptHistoryStore,
+  ) {
+    super(tui, theme, keybindings);
+  }
+
+  override addToHistory(text: string): void {
+    super.addToHistory(text);
+    this.store.add(text);
+  }
+
+  override handleInput(data: string): void {
+    if (matchesKey(data, "ctrl+r")) {
+      this.onSearch?.("reverse");
+      return;
+    }
+    if (matchesKey(data, "ctrl+s")) {
+      this.onSearch?.("forward");
+      return;
+    }
+
+    const isUp = matchesKey(data, "up") || matchesKey(data, "ctrl+p");
+    const isDown = matchesKey(data, "down") || matchesKey(data, "ctrl+n");
+
+    // Within the prompt box, let the base editor move line-by-line. Only when
+    // the cursor is already at the first/last line do we step into history.
+    if (isUp && this.isOnFirstLine()) {
+      this.navigatePromptHistory("previous");
+      return;
+    }
+    if (isDown && this.isOnLastLine()) {
+      this.navigatePromptHistory("next");
+      return;
+    }
+
+    // Any other key (typing, editing, moving) leaves history browsing.
+    this.resetPromptHistory();
+    super.handleInput(data);
+  }
+
+  private isOnFirstLine(): boolean {
+    return this.getCursor().line === 0;
+  }
+
+  private isOnLastLine(): boolean {
+    return this.getCursor().line >= this.getLines().length - 1;
+  }
+
+  private resetPromptHistory(): void {
+    this.promptHistoryIndex = -1;
+    this.promptHistoryDraft = "";
+  }
+
+  private navigatePromptHistory(direction: "previous" | "next"): void {
+    const entries = this.store.entriesDescending();
+    if (entries.length === 0) return;
+
+    if (direction === "previous") {
+      if (this.promptHistoryIndex === -1) {
+        this.promptHistoryDraft = this.getText();
+      }
+      if (this.promptHistoryIndex < entries.length - 1) {
+        this.promptHistoryIndex++;
+        this.setText(entries[this.promptHistoryIndex].text);
+      }
+    } else {
+      if (this.promptHistoryIndex > -1) {
+        this.promptHistoryIndex--;
+        this.setText(this.promptHistoryIndex === -1 ? this.promptHistoryDraft : entries[this.promptHistoryIndex].text);
+      }
+    }
+
+    this.tui.requestRender();
+  }
+}
+
+function openSearch(
+  ctx: ExtensionContext,
+  store: PromptHistoryStore,
+  direction: SearchDirection,
+  editor: PromptHistoryEditor,
+): void {
+  const draft = editor.getText();
+  void ctx.ui
+    .custom<string | undefined>(
+      (tui, theme, _keybindings, done) => {
+        const commit = (text: string) => {
+          editor.setText(text);
+          tui.requestRender();
+        };
+        return new HistorySearchComponent(theme, tui, store, direction, draft, commit, done);
+      },
+      {
+        overlay: true,
+        overlayOptions: {
+          anchor: "top-center",
+          width: "80%",
+          maxHeight: "40%",
+          margin: { top: 2, bottom: 1 },
+        },
+      },
+    )
+    .catch(() => undefined);
+}
+
+export default function (pi: ExtensionAPI) {
+  pi.on("session_start", (_event, ctx) => {
+    if (ctx.mode !== "tui") return;
+
+    const store = buildStore(ctx.sessionManager.getSessionDir());
+
+    ctx.ui.setEditorComponent((tui, theme, keybindings) => {
+      const editor = new PromptHistoryEditor(tui, theme, keybindings, store);
+      editor.onSearch = (direction) => openSearch(ctx, store, direction, editor);
+      return editor;
+    });
+  });
+}
