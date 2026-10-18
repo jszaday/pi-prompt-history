@@ -7,6 +7,7 @@
  *   every session under the active session directory (merged across projects).
  * - Up / Ctrl+P and Down / Ctrl+N move within the prompt box line-by-line;
  *   going past the first/last line moves to the previous/next history prompt.
+ *   Up past the oldest prompt rolls over to the newest.
  * - The search overlay supports full Emacs editing keys:
  *     C-a C-e C-b C-f C-h C-d C-u C-k C-w C-y, C-g/Esc cancel, Enter accept.
  *
@@ -463,10 +464,9 @@ class PromptHistoryEditor extends CustomEditor {
       if (this.promptHistoryIndex === -1) {
         this.promptHistoryDraft = this.getText();
       }
-      if (this.promptHistoryIndex < entries.length - 1) {
-        this.promptHistoryIndex++;
-        this.setText(entries[this.promptHistoryIndex].text);
-      }
+      // Past the oldest entry, roll over to the newest.
+      this.promptHistoryIndex = this.promptHistoryIndex < entries.length - 1 ? this.promptHistoryIndex + 1 : 0;
+      this.setText(entries[this.promptHistoryIndex].text);
     } else {
       if (this.promptHistoryIndex > -1) {
         this.promptHistoryIndex--;
