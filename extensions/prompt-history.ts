@@ -19,7 +19,7 @@
 
 import { CustomEditor, type ExtensionAPI, type ExtensionContext, type KeybindingsManager, type Theme } from "@earendil-works/pi-coding-agent";
 import { CURSOR_MARKER, decodeKittyPrintable, fuzzyFilter, matchesKey, truncateToWidth, visibleWidth, type EditorTheme, type Focusable, type TUI } from "@earendil-works/pi-tui";
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 
 type SearchDirection = "reverse" | "forward";
@@ -31,13 +31,22 @@ interface HistoryEntry {
 
 const MAX_HISTORY = 10_000;
 
+function dedupeKey(text: string): string {
+  return text.trim().replace(/\n/g, "");
+}
+
 /** Global, merged prompt history, most-recent-last internally. */
 class PromptHistoryStore {
   private byText = new Map<string, HistoryEntry>();
+  private keys = new Set<string>();
   private ascending: HistoryEntry[] = [];
 
+  /**
+   * Whether the prompt is already stored. Compared without newlines: pi joins a
+   * multi-text-block prompt with "" where extractText joins with "\n".
+   */
   has(text: string): boolean {
-    return this.byText.has(text.trim());
+    return this.keys.has(dedupeKey(text));
   }
 
   add(text: string, timestamp: number = Date.now()): void {
@@ -50,6 +59,7 @@ class PromptHistoryStore {
     } else {
       const entry: HistoryEntry = { text: trimmed, timestamp };
       this.byText.set(trimmed, entry);
+      this.keys.add(dedupeKey(trimmed));
       this.ascending.push(entry);
     }
 
@@ -57,6 +67,7 @@ class PromptHistoryStore {
     while (this.ascending.length > MAX_HISTORY) {
       const oldest = this.ascending.shift()!;
       this.byText.delete(oldest.text);
+      this.keys.delete(dedupeKey(oldest.text));
     }
   }
 
@@ -95,19 +106,35 @@ function extractUserPrompt(entry: unknown): { text: string; timestamp: number } 
   return { text, timestamp: Number.isFinite(timestamp) && timestamp > 0 ? timestamp : 0 };
 }
 
-function collectSessionFiles(dir: string): string[] {
+function collectSessionFiles(dir: string, seen: Set<string> = new Set()): string[] {
   const out: string[] = [];
+  let real: string;
   let entries;
   try {
+    real = realpathSync(dir);
+    // Symlinked directories are followed; the visited set prevents loops.
+    if (seen.has(real)) return out;
+    seen.add(real);
     entries = readdirSync(dir, { withFileTypes: true });
   } catch {
     return out;
   }
   for (const entry of entries) {
     const full = join(dir, entry.name);
-    if (entry.isDirectory()) {
-      out.push(...collectSessionFiles(full));
-    } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+    let isDir = entry.isDirectory();
+    let isFile = entry.isFile();
+    if (entry.isSymbolicLink()) {
+      try {
+        const st = statSync(full);
+        isDir = st.isDirectory();
+        isFile = st.isFile();
+      } catch {
+        continue;
+      }
+    }
+    if (isDir) {
+      out.push(...collectSessionFiles(full, seen));
+    } else if (isFile && entry.name.endsWith(".jsonl")) {
       out.push(full);
     }
   }
@@ -115,13 +142,16 @@ function collectSessionFiles(dir: string): string[] {
 }
 
 /**
- * pi keeps sessions in `<sessions root>/--<encoded cwd>--/`, so the per-cwd
- * directory is one level below the root that holds every project. A custom
- * session directory has no such shape; use it as given.
+ * pi keeps sessions in `<agent dir>/sessions/--<encoded cwd>--/` (the cwd `/`
+ * encodes to `----`), so the per-cwd directory sits one level below a root
+ * named `sessions` that holds every project. Anything else (a custom session
+ * directory) is used as given.
  */
 function resolveSessionsRoot(sessionDir: string): string {
   const name = basename(sessionDir);
-  return name.length > 4 && name.startsWith("--") && name.endsWith("--") ? dirname(sessionDir) : sessionDir;
+  const parent = dirname(sessionDir);
+  const looksPerCwd = name.length >= 4 && name.startsWith("--") && name.endsWith("--");
+  return looksPerCwd && basename(parent) === "sessions" ? parent : sessionDir;
 }
 
 function buildStore(sessionDir: string): PromptHistoryStore {
@@ -164,7 +194,7 @@ class HistorySearchComponent implements Focusable {
     store: PromptHistoryStore,
     private readonly direction: SearchDirection,
     private readonly draft: string,
-    private readonly commit: (text: string) => void,
+    private readonly commit: (text: string, accepted: boolean) => void,
     private readonly done: (result: string | undefined) => void,
   ) {
     this.baseEntries = store.entriesDescending();
@@ -173,7 +203,7 @@ class HistorySearchComponent implements Focusable {
 
   handleInput(data: string): void {
     if (matchesKey(data, "escape") || matchesKey(data, "ctrl+g") || matchesKey(data, "ctrl+c")) {
-      this.commit(this.draft);
+      this.commit(this.draft, false);
       this.done(undefined);
       return;
     }
@@ -181,10 +211,10 @@ class HistorySearchComponent implements Focusable {
     if (matchesKey(data, "enter") || matchesKey(data, "return")) {
       const entry = this.filtered[this.selected];
       if (entry) {
-        this.commit(entry.text);
+        this.commit(entry.text, true);
         this.done(entry.text);
       } else {
-        this.commit(this.draft);
+        this.commit(this.draft, false);
         this.done(undefined);
       }
       return;
@@ -494,7 +524,7 @@ class PromptHistoryEditor extends CustomEditor {
     return edge === "first" ? this.getCursor().line === 0 : this.getCursor().line >= this.getLines().length - 1;
   }
 
-  /** Leave history browsing, e.g. after the search overlay replaced the text. */
+  /** Leave history browsing, e.g. after an accepted search result replaced the text. */
   endHistoryBrowsing(): void {
     this.resetPromptHistory();
   }
@@ -537,9 +567,10 @@ function openSearch(
   void ctx.ui
     .custom<string | undefined>(
       (tui, theme, _keybindings, done) => {
-        const commit = (text: string) => {
+        const commit = (text: string, accepted: boolean) => {
           editor.setText(text);
-          editor.endHistoryBrowsing();
+          // Cancel keeps browsing state so Down can still return to the original draft.
+          if (accepted) editor.endHistoryBrowsing();
           tui.requestRender();
         };
         return new HistorySearchComponent(theme, tui, store, direction, draft, commit, done);

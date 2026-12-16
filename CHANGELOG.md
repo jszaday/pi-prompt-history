@@ -11,7 +11,7 @@ All notable changes to this project are documented in this file. The format foll
 - Moving within a recalled multi-line prompt no longer resets history browsing.
 - Cancelling the search or stepping back down to your draft keeps pasted content instead of dropping it.
 - Resuming, forking or navigating a session no longer moves old prompts above newer ones.
-- Session loading skips non-user lines before parsing them.
+- Session loading follows symlinked project directories and skips non-user lines before parsing them.
 
 ## [0.1.0] - 2026-12-16
 

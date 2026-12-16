@@ -35,24 +35,24 @@ The extension replaces pi's prompt editor with its own subclass of pi's `CustomE
 
 Requirements: pi with `@earendil-works/pi-coding-agent` and `@earendil-works/pi-tui` (supplied by pi), and Node.js 22.19 or newer.
 
-From a local checkout, add its path to `packages` in `~/.pi/agent/settings.json`:
-
-```json
-{
-  "packages": ["/path/to/pi-prompt-history"]
-}
-```
-
 From npm:
 
 ```sh
 pi install npm:@jszaday/pi-prompt-history
 ```
 
-From git, once the repository is published:
+Or from git:
 
 ```sh
 pi install git:github.com/jszaday/pi-prompt-history
+```
+
+Or from a local checkout, add its path to `packages` in `~/.pi/agent/settings.json`:
+
+```json
+{
+  "packages": ["/path/to/pi-prompt-history"]
+}
 ```
 
 There is no configuration.
