@@ -1,7 +1,6 @@
 {
   "name": "@jszaday/pi-prompt-history",
   "version": "0.1.0",
-  "private": true,
   "repository": {
     "type": "git",
     "url": "git+https://github.com/jszaday/pi-prompt-history.git"
@@ -37,6 +36,9 @@
     "CHANGELOG.md",
     "LICENSE"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "check": "npm run typecheck",
     "typecheck": "tsc --noEmit -p tsconfig.json"
