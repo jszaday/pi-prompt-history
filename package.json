@@ -41,6 +41,7 @@
   },
   "scripts": {
     "check": "npm run typecheck",
+    "prepublishOnly": "npm run check",
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "peerDependencies": {
