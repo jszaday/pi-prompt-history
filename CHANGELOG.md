@@ -4,7 +4,14 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
-### Fixed
+## [0.1.0] - 2026-12-16
+
+### Added
+
+- Extracted from the owner's dotclaude configuration repository, where the extension lived as a single file, into a standalone pi package with its history. Behavior is unchanged apart from the fixes below.
+- `package.json` as a pi package, a typecheck (`npm run check`), README and MIT license.
+
+### Fixed (relative to the extracted extension)
 
 - History now spans every project: it reads pi's whole sessions root instead of only the current project's directory (a custom session directory is still used as given).
 - Up and Down use pi's configured cursor keys, are left to pi while the autocomplete menu is open, and treat wrapped lines as lines. `Ctrl+P` and `Ctrl+N` are no longer bound, which restores pi's `Ctrl+P` (cycle model).
@@ -12,10 +19,3 @@ All notable changes to this project are documented in this file. The format foll
 - Cancelling the search or stepping back down to your draft keeps pasted content instead of dropping it.
 - Resuming, forking or navigating a session no longer moves old prompts above newer ones.
 - Session loading follows symlinked project directories and skips non-user lines before parsing them.
-
-## [0.1.0] - 2026-12-16
-
-### Added
-
-- Extracted from the owner's dotclaude configuration repository, where the extension lived as a single file, into a standalone pi package with its history. Behavior is unchanged.
-- `package.json` as a pi package, a typecheck (`npm run check`), README and MIT license.
