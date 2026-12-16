@@ -15,17 +15,19 @@ A shared, shell-like prompt history for the [pi coding agent](https://github.com
 In the prompt editor:
 
 - `Ctrl+R` or `Ctrl+S` opens the search, which lists matches newest first.
-- `Up` / `Ctrl+P` and `Down` / `Ctrl+N` move line by line inside a multi-line prompt; past the first or last line they move to the previous or next prompt in the history. Up past the oldest prompt rolls over to the newest.
+- `Up` and `Down` (pi's configured cursor-up and cursor-down keys, so remaps are respected) move line by line inside a multi-line prompt, wrapped lines included; past the first or last line they move to the previous or next prompt in the history. Up past the oldest prompt rolls over to the newest. While pi's autocomplete menu is open, Up and Down belong to the menu.
+- `Ctrl+P` and `Ctrl+N` are not bound, so pi's own `Ctrl+P` (cycle model) keeps working.
 
 In the search overlay:
 
 - Type to filter (fuzzy match). `Enter` puts the selected prompt in the editor; `Esc`, `Ctrl+G` or `Ctrl+C` cancels and restores your draft.
+- Pasted blocks in an unsent draft are restored as their full text, not as `[paste #1 …]` markers, when you cancel the search or step back down to the draft.
 - `Ctrl+R` moves to the next older match and `Ctrl+S` to the next newer one, as in readline; `Up`/`Ctrl+P` and `Down`/`Ctrl+N`/`Tab` move the selection.
 - Emacs editing keys: `C-a` `C-e` `C-b` `C-f` `C-h` `C-d` `C-u` `C-k` `C-w` `C-y`.
 
 ## How it works
 
-At session start, in the interactive TUI only, the extension reads every `*.jsonl` session file under the active session directory, collects the user prompts, deduplicates them by text (keeping the latest time), and keeps the newest 10,000. Prompts you submit during the session are added to that history. Nothing is written to disk: the history is rebuilt from pi's own session files each time, so deleting a session removes its prompts.
+At session start, in the interactive TUI only, the extension reads every `*.jsonl` session file under pi's sessions root (the directory holding one subdirectory per project, `~/.pi/agent/sessions` by default), collects the user prompts, deduplicates them by text (keeping the latest time), and keeps the newest 10,000. If you use a custom session directory, only that directory is read. Prompts you submit during the session are added to that history; prompts from other sessions running at the same time appear only after the next session start. Resuming, forking or navigating a session does not reorder history, and resubmitting an old prompt does not move it to the top until the next session start. Nothing is written to disk: the history is rebuilt from pi's own session files each time, so deleting a session removes its prompts.
 
 The extension replaces pi's prompt editor with its own subclass of pi's `CustomEditor`. Another extension that also replaces the editor conflicts with it; whichever sets the editor last wins.
 
@@ -39,6 +41,12 @@ From a local checkout, add its path to `packages` in `~/.pi/agent/settings.json`
 {
   "packages": ["/path/to/pi-prompt-history"]
 }
+```
+
+From npm:
+
+```sh
+pi install npm:@jszaday/pi-prompt-history
 ```
 
 From git, once the repository is published:

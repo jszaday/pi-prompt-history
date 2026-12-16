@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Fixed
+
+- History now spans every project: it reads pi's whole sessions root instead of only the current project's directory (a custom session directory is still used as given).
+- Up and Down use pi's configured cursor keys, are left to pi while the autocomplete menu is open, and treat wrapped lines as lines. `Ctrl+P` and `Ctrl+N` are no longer bound, which restores pi's `Ctrl+P` (cycle model).
+- Moving within a recalled multi-line prompt no longer resets history browsing.
+- Cancelling the search or stepping back down to your draft keeps pasted content instead of dropping it.
+- Resuming, forking or navigating a session no longer moves old prompts above newer ones.
+- Session loading skips non-user lines before parsing them.
+
 ## [0.1.0] - 2026-12-16
 
 ### Added

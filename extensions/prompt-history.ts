@@ -4,21 +4,23 @@
  * A shell-like, shared prompt history for Pi.
  *
  * - Ctrl+R / Ctrl+S open an fzf-style fuzzy search over every user prompt from
- *   every session under the active session directory (merged across projects).
- * - Up / Ctrl+P and Down / Ctrl+N move within the prompt box line-by-line;
- *   going past the first/last line moves to the previous/next history prompt.
- *   Up past the oldest prompt rolls over to the newest.
+ *   every session under the sessions root (merged across projects).
+ * - Up and Down (pi's configured cursor-up/down keys) move within the prompt
+ *   box line-by-line; going past the first/last visual line moves to the
+ *   previous/next history prompt. Up past the oldest prompt rolls over to the
+ *   newest. Both are left to pi while the autocomplete menu is open.
  * - The search overlay supports full Emacs editing keys:
  *     C-a C-e C-b C-f C-h C-d C-u C-k C-w C-y, C-g/Esc cancel, Enter accept.
  *
- * The editor's own in-memory history is seeded from the merged store on
- * session start, and newly submitted prompts are added back into the store.
+ * The merged store is built from the session files on session start (pi's
+ * own editor history is not seeded; this extension navigates the store
+ * itself), and newly submitted prompts are added back into the store.
  */
 
 import { CustomEditor, type ExtensionAPI, type ExtensionContext, type KeybindingsManager, type Theme } from "@earendil-works/pi-coding-agent";
 import { CURSOR_MARKER, decodeKittyPrintable, fuzzyFilter, matchesKey, truncateToWidth, visibleWidth, type EditorTheme, type Focusable, type TUI } from "@earendil-works/pi-tui";
 import { readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 type SearchDirection = "reverse" | "forward";
 
@@ -33,6 +35,10 @@ const MAX_HISTORY = 10_000;
 class PromptHistoryStore {
   private byText = new Map<string, HistoryEntry>();
   private ascending: HistoryEntry[] = [];
+
+  has(text: string): boolean {
+    return this.byText.has(text.trim());
+  }
 
   add(text: string, timestamp: number = Date.now()): void {
     const trimmed = text.trim();
@@ -108,13 +114,24 @@ function collectSessionFiles(dir: string): string[] {
   return out;
 }
 
+/**
+ * pi keeps sessions in `<sessions root>/--<encoded cwd>--/`, so the per-cwd
+ * directory is one level below the root that holds every project. A custom
+ * session directory has no such shape; use it as given.
+ */
+function resolveSessionsRoot(sessionDir: string): string {
+  const name = basename(sessionDir);
+  return name.length > 4 && name.startsWith("--") && name.endsWith("--") ? dirname(sessionDir) : sessionDir;
+}
+
 function buildStore(sessionDir: string): PromptHistoryStore {
   const store = new PromptHistoryStore();
   for (const file of collectSessionFiles(sessionDir)) {
     try {
       const content = readFileSync(file, "utf8");
       for (const line of content.split("\n")) {
-        if (!line.trim()) continue;
+        // Cheap pre-filter: the store spans every project, so skip parsing non-user lines.
+        if (!line.includes('"role":"user"')) continue;
         let parsed: unknown;
         try {
           parsed = JSON.parse(line);
@@ -403,15 +420,18 @@ class PromptHistoryEditor extends CustomEditor {
   constructor(
     tui: TUI,
     theme: EditorTheme,
-    keybindings: KeybindingsManager,
+    private readonly historyKeybindings: KeybindingsManager,
     private readonly store: PromptHistoryStore,
   ) {
-    super(tui, theme, keybindings);
+    super(tui, theme, historyKeybindings);
   }
 
   override addToHistory(text: string): void {
     super.addToHistory(text);
-    this.store.add(text);
+    // pi replays addToHistory on resume/fork/tree navigation; stamping those
+    // with the current time would reorder old prompts above newer ones. Only
+    // prompts the store has not seen are new.
+    if (!this.store.has(text)) this.store.add(text);
   }
 
   override handleInput(data: string): void {
@@ -424,17 +444,30 @@ class PromptHistoryEditor extends CustomEditor {
       return;
     }
 
-    const isUp = matchesKey(data, "up") || matchesKey(data, "ctrl+p");
-    const isDown = matchesKey(data, "down") || matchesKey(data, "ctrl+n");
-
-    // Within the prompt box, let the base editor move line-by-line. Only when
-    // the cursor is already at the first/last line do we step into history.
-    if (isUp && this.isOnFirstLine()) {
-      this.navigatePromptHistory("previous");
+    // pi owns Up/Down while its autocomplete menu is open.
+    if (this.isShowingAutocomplete()) {
+      super.handleInput(data);
       return;
     }
-    if (isDown && this.isOnLastLine()) {
-      this.navigatePromptHistory("next");
+
+    // Use the configured cursor keys (respects user remaps; Ctrl+P/Ctrl+N are
+    // left to pi's own bindings). Within the prompt box, the base editor moves
+    // line-by-line without leaving history browsing; only at the first/last
+    // visual line do we step into history.
+    if (this.historyKeybindings.matches(data, "tui.editor.cursorUp")) {
+      if (this.isOnEdgeLine("first")) {
+        this.navigatePromptHistory("previous");
+      } else {
+        super.handleInput(data);
+      }
+      return;
+    }
+    if (this.historyKeybindings.matches(data, "tui.editor.cursorDown")) {
+      if (this.promptHistoryIndex > -1 && this.isOnEdgeLine("last")) {
+        this.navigatePromptHistory("next");
+      } else {
+        super.handleInput(data);
+      }
       return;
     }
 
@@ -443,12 +476,27 @@ class PromptHistoryEditor extends CustomEditor {
     super.handleInput(data);
   }
 
-  private isOnFirstLine(): boolean {
-    return this.getCursor().line === 0;
+  /**
+   * Whether the cursor is on the first/last wrapped (visual) line. pi's Editor
+   * has this as a private method; use it when present and fall back to logical
+   * lines otherwise (long wrapped lines then count as one line).
+   */
+  private isOnEdgeLine(edge: "first" | "last"): boolean {
+    const probe = this as unknown as { isOnFirstVisualLine?: () => boolean; isOnLastVisualLine?: () => boolean };
+    const visual = edge === "first" ? probe.isOnFirstVisualLine : probe.isOnLastVisualLine;
+    if (typeof visual === "function") {
+      try {
+        return visual.call(this);
+      } catch {
+        // Fall through to the logical-line test.
+      }
+    }
+    return edge === "first" ? this.getCursor().line === 0 : this.getCursor().line >= this.getLines().length - 1;
   }
 
-  private isOnLastLine(): boolean {
-    return this.getCursor().line >= this.getLines().length - 1;
+  /** Leave history browsing, e.g. after the search overlay replaced the text. */
+  endHistoryBrowsing(): void {
+    this.resetPromptHistory();
   }
 
   private resetPromptHistory(): void {
@@ -462,7 +510,8 @@ class PromptHistoryEditor extends CustomEditor {
 
     if (direction === "previous") {
       if (this.promptHistoryIndex === -1) {
-        this.promptHistoryDraft = this.getText();
+        // Expanded, so pasted content survives setText (which clears paste markers' contents).
+        this.promptHistoryDraft = this.getExpandedText();
       }
       // Past the oldest entry, roll over to the newest.
       this.promptHistoryIndex = this.promptHistoryIndex < entries.length - 1 ? this.promptHistoryIndex + 1 : 0;
@@ -484,12 +533,13 @@ function openSearch(
   direction: SearchDirection,
   editor: PromptHistoryEditor,
 ): void {
-  const draft = editor.getText();
+  const draft = editor.getExpandedText();
   void ctx.ui
     .custom<string | undefined>(
       (tui, theme, _keybindings, done) => {
         const commit = (text: string) => {
           editor.setText(text);
+          editor.endHistoryBrowsing();
           tui.requestRender();
         };
         return new HistorySearchComponent(theme, tui, store, direction, draft, commit, done);
@@ -511,7 +561,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_start", (_event, ctx) => {
     if (ctx.mode !== "tui") return;
 
-    const store = buildStore(ctx.sessionManager.getSessionDir());
+    const store = buildStore(resolveSessionsRoot(ctx.sessionManager.getSessionDir()));
 
     ctx.ui.setEditorComponent((tui, theme, keybindings) => {
       const editor = new PromptHistoryEditor(tui, theme, keybindings, store);
