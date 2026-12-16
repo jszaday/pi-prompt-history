@@ -1,5 +1,7 @@
 # pi-prompt-history
 
+[![CI](https://github.com/jszaday/pi-prompt-history/actions/workflows/ci.yml/badge.svg)](https://github.com/jszaday/pi-prompt-history/actions/workflows/ci.yml) [![license](https://img.shields.io/github/license/jszaday/pi-prompt-history)](https://github.com/jszaday/pi-prompt-history/blob/main/LICENSE)
+
 A shared, shell-like prompt history for the [pi coding agent](https://github.com/earendil-works/pi) (`pi-coding-agent`). Pi's editor remembers the prompts of the current session only. pi-prompt-history merges every prompt you have typed in every session into one history, so Up recalls yesterday's prompt from another project and Ctrl+R finds it by a few letters, the way a shell history does.
 
 ## Why use it
@@ -42,7 +44,7 @@ From a local checkout, add its path to `packages` in `~/.pi/agent/settings.json`
 From git, once the repository is published:
 
 ```sh
-pi install git:github.com/<owner>/pi-prompt-history
+pi install git:github.com/jszaday/pi-prompt-history
 ```
 
 There is no configuration.

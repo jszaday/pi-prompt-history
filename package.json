@@ -2,6 +2,14 @@
   "name": "@jszaday/pi-prompt-history",
   "version": "0.1.0",
   "private": true,
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jszaday/pi-prompt-history.git"
+  },
+  "bugs": {
+    "url": "https://github.com/jszaday/pi-prompt-history/issues"
+  },
+  "homepage": "https://github.com/jszaday/pi-prompt-history#readme",
   "license": "MIT",
   "author": "Justin Szaday",
   "type": "module",
