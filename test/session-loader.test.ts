@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { PromptHistoryStore } from "../extensions/history-store.ts";
-import { collectSessionFiles, loadSessionPrompts } from "../extensions/session-loader.ts";
+import { READ_CONCURRENCY, collectSessionFiles, loadSessionPrompts } from "../extensions/session-loader.ts";
 
 const root = mkdtempSync(join(tmpdir(), "prompt-history-test-"));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -89,7 +89,27 @@ test("the loader yields to the event loop after every file", async () => {
   const readFile = async () => line("p", 1); // resolves without real I/O, so only an explicit yield lets the loop turn
   const store = new PromptHistoryStore((s) => loadSessionPrompts(dir, s, extract, { readFile }));
   const turns = await loopTurnsDuring(() => store.load());
-  assert.ok(turns >= count - 1, `expected at least ${count - 1} loop turns, saw ${turns}`);
+  const batches = Math.ceil(count / READ_CONCURRENCY);
+  assert.ok(turns >= batches, `expected at least ${batches} loop turns, saw ${turns}`);
+});
+
+test("file reads run concurrently but never more than READ_CONCURRENCY at once", async () => {
+  const dir = join(root, "concurrent");
+  mkdirSync(dir, { recursive: true });
+  const count = READ_CONCURRENCY * 4;
+  for (let i = 0; i < count; i++) writeFileSync(join(dir, i + ".jsonl"), "");
+  let inFlight = 0;
+  let peak = 0;
+  const readFile = async () => {
+    inFlight++;
+    peak = Math.max(peak, inFlight);
+    await new Promise((r) => setTimeout(r, 2));
+    inFlight--;
+    return line("p", 1);
+  };
+  const store = new PromptHistoryStore((s) => loadSessionPrompts(dir, s, extract, { readFile }));
+  await store.load();
+  assert.equal(peak, READ_CONCURRENCY);
 });
 
 test("a missing sessions directory loads nothing and does not throw", async () => {

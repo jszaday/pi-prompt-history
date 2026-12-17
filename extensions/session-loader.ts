@@ -17,6 +17,12 @@ export interface LoadOptions {
   readFile?: ReadSessionFile;
 }
 
+/**
+ * Most session files read at once. Bounds the file buffers held in memory
+ * (each can be tens of MB) while still overlapping reads with parsing.
+ */
+export const READ_CONCURRENCY = 8;
+
 const defaultReadFile: ReadSessionFile = (file, signal) => fsReadFile(file, { encoding: "utf8", signal });
 
 export type PromptExtractor = (entry: unknown) => { text: string; timestamp: number } | undefined;
@@ -65,8 +71,7 @@ export async function loadSessionPrompts(
   extractUserPrompt: PromptExtractor,
   { signal, readFile = defaultReadFile }: LoadOptions = {},
 ): Promise<void> {
-  for (const file of await collectSessionFiles(sessionDir)) {
-    if (signal?.aborted) return;
+  const loadFile = async (file: string): Promise<void> => {
     try {
       const content = await readFile(file, signal);
       for (const line of content.split("\n")) {
@@ -84,7 +89,15 @@ export async function loadSessionPrompts(
     } catch {
       // Skip unreadable/removed session files.
     }
-    // Parsing a file is synchronous; let input and rendering run between files.
-    await yieldToEventLoop();
-  }
+  };
+  const files = await collectSessionFiles(sessionDir);
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    while (next < files.length && !signal?.aborted) {
+      await loadFile(files[next++]!);
+      // Parsing a file is synchronous; let input and rendering run between files.
+      await yieldToEventLoop();
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(READ_CONCURRENCY, files.length) }, worker));
 }
