@@ -14,6 +14,8 @@ export interface HistoryEntry {
 /** A stored entry: the prompt plus its case-folded text, computed once when it is added, for the search matcher. */
 export interface SearchEntry extends HistoryEntry {
   folded: string;
+  /** Set on a prompt imported from another tool: shown in search, never in Up/Down. */
+  source?: "claude";
 }
 
 export const MAX_HISTORY = 10_000;
@@ -24,6 +26,9 @@ export function dedupeKey(text: string): string {
 
 /** Fills the store; it should stop reading when `signal` aborts. */
 export type PromptLoader = (store: PromptHistoryStore, signal: AbortSignal) => Promise<void>;
+
+/** Fills the store's search-only imports; a failure is ignored, since an import source is optional. */
+export type ImportLoader = (sink: { addImported(text: string, timestamp: number): void }, signal: AbortSignal) => Promise<void>;
 
 export interface StoreOptions {
   /** Called at most once, when a load ended with files skipped or with a failure; the message names the cause and the action. */
@@ -40,6 +45,9 @@ export class PromptHistoryStore {
   private pending: { text: string; timestamp: number }[] = [];
   private listeners = new Set<() => void>();
   private notifyTimer: ReturnType<typeof setTimeout> | undefined;
+  // Search-only prompts from another tool: outside the cap, never in entriesDescending().
+  private imported = new Map<string, SearchEntry>();
+  private importer: ImportLoader | undefined;
 
   private readonly loader: PromptLoader;
   private readonly controller = new AbortController();
@@ -51,6 +59,11 @@ export class PromptHistoryStore {
   constructor(loader: PromptLoader = async () => {}, options: StoreOptions = {}) {
     this.loader = loader;
     this.onProblem = options.onProblem;
+  }
+
+  /** Adds a search-only source that loads with the store. Call before `load()`. */
+  setImporter(importer: ImportLoader): void {
+    this.importer = importer;
   }
 
   /** Session files the loader could not read (not counting files deleted mid-load). */
@@ -102,6 +115,11 @@ export class PromptHistoryStore {
     this.state = "loading";
     let failure: unknown;
     let failed = false;
+    // Search-only, so nothing that waits on the load (Up/Down) may wait on it. It lands whenever it is
+    // ready and tells subscribers; a failure is silent by design (absent source) and never fails the load.
+    void this.importer?.(this, this.controller.signal)
+      .catch(() => {})
+      .then(() => this.scheduleNotify());
     try {
       await this.loader(this, this.controller.signal);
     } catch (error) {
@@ -243,7 +261,43 @@ export class PromptHistoryStore {
     throw new Error("prompt-history: internal error, a stored entry is missing from the ordered list");
   }
 
-  /** Newest → oldest (for display and navigation). */
+  /** For an import source: a prompt typed elsewhere. Search-only; the latest time wins. */
+  addImported(text: string, timestamp: number = 0): void {
+    const trimmed = text.trim();
+    if (!trimmed || this.disposed || isPelegateEnvelope(trimmed)) return;
+    const existing = this.imported.get(trimmed);
+    if (existing) {
+      if (timestamp > existing.timestamp) existing.timestamp = timestamp;
+    } else {
+      this.imported.set(trimmed, { text: trimmed, timestamp, folded: fold(trimmed), source: "claude" });
+    }
+    // Also after the pi load ended: an import that lands late must reach an open search.
+    this.scheduleNotify();
+  }
+
+  /**
+   * Newest → oldest for search: the pi prompts plus the imported ones, minus any
+   * imported prompt that a pi prompt already holds (the pi entry wins, so a
+   * recalled prompt is listed once and unmarked).
+   */
+  searchEntriesDescending(): SearchEntry[] {
+    const pi = this.entriesDescending();
+    if (this.imported.size === 0) return pi;
+    const foreign = [...this.imported.values()]
+      .filter((e) => !this.keys.has(dedupeKey(e.text)))
+      .sort((a, b) => b.timestamp - a.timestamp);
+    const merged: SearchEntry[] = [];
+    let i = 0;
+    let j = 0;
+    while (i < pi.length || j < foreign.length) {
+      // On a tie the pi prompt comes first.
+      if (j >= foreign.length || (i < pi.length && pi[i]!.timestamp >= foreign[j]!.timestamp)) merged.push(pi[i++]!);
+      else merged.push(foreign[j++]!);
+    }
+    return merged;
+  }
+
+  /** Newest → oldest (for display and navigation). Pi prompts only. */
   entriesDescending(): SearchEntry[] {
     return [...this.ascending].reverse();
   }

@@ -29,6 +29,8 @@ In the search overlay:
 
 In the interactive TUI only, the first time you open search or step through history (not at session start, so sessions that never use history pay nothing), the extension reads in the background every `*.jsonl` session file under pi's sessions root (the directory holding one subdirectory per project, `~/.pi/agent/sessions` by default), collects the user prompts (a message is skipped when its text, after trimming, starts with the envelope that [pelegate](https://github.com/jszaday/pi-pelegate) wraps around messages other agents send; a prompt that merely mentions it is kept), deduplicates them by text (keeping the latest time), and keeps the newest 10,000. If you use a custom session directory, only that directory is read. Prompts you submit during the session are added to that history; prompts from other sessions running at the same time appear only after the next load (the next session that uses history). Resuming, forking or navigating a session does not reorder history, and resubmitting an old prompt does not move it to the top until the next load. Nothing is written to disk: the history is rebuilt from pi's own session files each time, so deleting a session removes its prompts.
 
+If Claude Code is installed, the prompts you typed into it are searchable too. The extension reads Claude Code's own log of typed prompts, `history.jsonl` in `~/.claude` (or in `$CLAUDE_CONFIG_DIR`), in place: nothing is copied, cached or written, and pasted content is not searched. Those prompts appear in the search marked `[claude]`, are not counted in the 10,000 cap, and never appear in Up/Down, which recall only what you typed in pi. A prompt that is identical to one from pi is listed once, as the pi prompt. The same pelegate-envelope filter applies. The log format is not documented by Anthropic, so lines that do not parse are skipped; if the file is absent or unreadable, nothing is added and nothing is reported. If Claude Code expires old log entries, they leave search with them.
+
 The search opens at once and fills in as files are read, with a "loading history…" note. The first Up or Down waits for the full load, with no indicator, and then applies your presses in order; typing any other key meanwhile cancels them. If some session files cannot be read, a one-line warning gives the count.
 
 The extension replaces pi's prompt editor with its own subclass of pi's `CustomEditor`. Another extension that also replaces the editor conflicts with it; whichever sets the editor last wins.
@@ -57,7 +59,7 @@ Or from a local checkout, add its path to `packages` in `~/.pi/agent/settings.js
 }
 ```
 
-There is no configuration.
+The Claude Code import is on by default because you asked for prompts from both tools in one search, the log is read in place and never copied, and an absent log changes nothing. It is read in the background and never delays Up/Down: prompts from the log join an open search as soon as they are read. There is one setting, an environment variable: set `PI_PROMPT_HISTORY_CLAUDE=0` (or `false`, `off`, `no`) to leave Claude Code's log unread. Otherwise there is no configuration.
 
 ## Development
 

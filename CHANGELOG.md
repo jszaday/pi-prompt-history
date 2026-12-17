@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Added
+
+- Prompts you typed into Claude Code are searchable. The extension reads Claude Code's own log of typed prompts (`history.jsonl` in `~/.claude`, or `$CLAUDE_CONFIG_DIR`) in place, with no copy, and shows them in Ctrl+R marked `[claude]`. They are search-only: Up/Down never returns one, and they do not count toward the 10,000-prompt cap. A prompt identical to one from pi is listed once; pelegate envelopes are excluded as for pi sessions; unparseable lines are skipped; an absent or unreadable log changes nothing and says nothing. Set `PI_PROMPT_HISTORY_CLAUDE=0` to turn it off.
+
 ### Fixed
 
 - Messages that [pelegate](https://github.com/jszaday/pi-pelegate) delivers to a session in its `<pelegate from="` envelope (replies, peer messages, delegated task prompts) are no longer recorded as prompts you typed, so they no longer appear in search or Up/Down. Without pelegate nothing changes. Prompts that merely mention `<pelegate` are kept.

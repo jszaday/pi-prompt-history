@@ -5,6 +5,8 @@
  *
  * - Ctrl+R / Ctrl+S open an fzf-style fuzzy search over every user prompt from
  *   every session under the sessions root (merged across projects).
+ * - Prompts you typed into Claude Code (its `history.jsonl`, read in place) are
+ *   searchable too, marked `[claude]`; they never appear in Up/Down.
  * - Up and Down (pi's configured cursor-up/down keys) move within the prompt
  *   box line-by-line; going past the first/last visual line moves to the
  *   previous/next history prompt. Up past the oldest prompt rolls over to the
@@ -28,6 +30,7 @@ import { HistoryNavigator, reselect } from "./history-navigation.ts";
 import { foldedFilter } from "./fold-match.ts";
 import type { PromptHistoryStore, SearchEntry } from "./history-store.ts";
 import { buildStore } from "./session-history.ts";
+import { claudeHistoryPath, claudeImportEnabled, loadClaudeHistory } from "./claude-history.ts";
 
 type SearchDirection = "reverse" | "forward";
 
@@ -66,12 +69,12 @@ class HistorySearchComponent implements Focusable {
     private readonly commit: (text: string, accepted: boolean) => void,
     private readonly done: (result: string | undefined) => void,
   ) {
-    this.baseEntries = this.store.entriesDescending();
+    this.baseEntries = this.store.searchEntriesDescending();
     this.filtered = this.baseEntries;
     // Entries stream in while the load runs; keep the selected prompt selected.
     this.unsubscribe = this.store.subscribe(() => {
       const selectedText = this.filtered[this.selected]?.text;
-      this.baseEntries = this.store.entriesDescending();
+      this.baseEntries = this.store.searchEntriesDescending();
       this.updateFilter();
       this.selected = reselect(this.selected, selectedText, this.filtered, this.userMoved);
       this.requestRender();
@@ -290,7 +293,8 @@ class HistorySearchComponent implements Focusable {
         const isSelected = start + i === this.selected;
         const prefix = isSelected ? th.fg("accent", "❯ ") : "  ";
         const maxText = innerW - 3;
-        const text = truncateToWidth(entry.text.replace(/\n/g, " "), maxText, "…");
+        const mark = entry.source === "claude" ? "[claude] " : "";
+        const text = truncateToWidth(mark + entry.text.replace(/\n/g, " "), maxText, "…");
         const body = isSelected ? th.bg("selectedBg", th.fg("text", text)) : th.fg("text", text);
         lines.push(row(" " + prefix + body));
       }
@@ -467,6 +471,10 @@ export default function (pi: ExtensionAPI) {
 
     current?.dispose();
     const store = buildStore(resolveSessionsRoot(ctx.sessionManager.getSessionDir()), (message) => ctx.ui.notify(message, "warning"));
+    if (claudeImportEnabled(process.env)) {
+      const path = claudeHistoryPath(process.env);
+      store.setImporter((sink, signal) => loadClaudeHistory(path, sink, signal));
+    }
     current = store;
 
     ctx.ui.setEditorComponent((tui, theme, keybindings) => {
