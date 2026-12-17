@@ -1,0 +1,56 @@
+/**
+ * Extraction of typed user prompts from pi session entries. Pure and
+ * dependency-free so it can be tested without pi.
+ */
+
+/**
+ * Opening of the envelope pelegate wraps around inter-agent messages that it
+ * injects into a session as a user-role message. This mirrors pelegate's
+ * envelope; pi records no source field for injected text, so the prefix is the
+ * only marker. It is tracked to become a versioned contract in
+ * jszaday/pi-pelegate#244. When pelegate is absent nothing starts with it and
+ * the filter is a no-op.
+ */
+export const PELEGATE_ENVELOPE_PREFIX = '<pelegate from="';
+
+/** Whether the text is a pelegate inter-agent envelope (leading whitespace ignored). */
+export function isPelegateEnvelope(text: string): boolean {
+  return text.trim().startsWith(PELEGATE_ENVELOPE_PREFIX);
+}
+
+export function extractText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .filter(
+        (block): block is { type: "text"; text: string } =>
+          !!block && (block as { type?: string }).type === "text" && typeof (block as { text?: unknown }).text === "string",
+      )
+      .map((block) => block.text)
+      .join("\n");
+  }
+  return "";
+}
+
+/**
+ * The prompt a session entry holds, or undefined when the entry is not a
+ * prompt the user typed: not a user message, empty, or a pelegate envelope
+ * (an agent's message). `custom_message` entries are not `message` entries and
+ * are skipped by the type check.
+ */
+export function extractUserPrompt(entry: unknown): { text: string; timestamp: number } | undefined {
+  const e = entry as { type?: string; timestamp?: string; message?: { role?: string; content?: unknown; timestamp?: number } };
+  if (!e || e.type !== "message") return undefined;
+  if (!e.message || e.message.role !== "user") return undefined;
+
+  const text = extractText(e.message.content).trim();
+  if (!text) return undefined;
+
+  if (isPelegateEnvelope(text)) return undefined;
+
+  let timestamp = typeof e.timestamp === "string" ? Date.parse(e.timestamp) : 0;
+  if (!Number.isFinite(timestamp) || timestamp <= 0) {
+    timestamp = typeof e.message.timestamp === "number" ? e.message.timestamp : 0;
+  }
+  return { text, timestamp: Number.isFinite(timestamp) && timestamp > 0 ? timestamp : 0 };
+}

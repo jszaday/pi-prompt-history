@@ -3,6 +3,8 @@
  * be tested without pi: the loader that fills it is injected.
  */
 
+import { isPelegateEnvelope } from "./session-prompts.ts";
+
 export interface HistoryEntry {
   text: string;
   timestamp: number;
@@ -151,6 +153,8 @@ export class PromptHistoryStore {
    * "already stored?" answer is unknown until the files have been read.
    */
   record(text: string): void {
+    // pi replays agent envelopes through addToHistory on resume/fork/tree; the file scan skips them, so the live path must too.
+    if (isPelegateEnvelope(text)) return;
     if (this.loaded) {
       if (!this.has(text)) this.add(text);
     } else {
