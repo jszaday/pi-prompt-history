@@ -1,0 +1,129 @@
+/**
+ * The merged prompt history. Pure and dependency-free (no pi, no fs) so it can
+ * be tested without pi: the loader that fills it is injected.
+ */
+
+export interface HistoryEntry {
+  text: string;
+  timestamp: number;
+}
+
+export const MAX_HISTORY = 10_000;
+
+export function dedupeKey(text: string): string {
+  return text.trim().replace(/\n/g, "");
+}
+
+/** Global, merged prompt history, most-recent-last internally. */
+export class PromptHistoryStore {
+  private byText = new Map<string, HistoryEntry>();
+  private keys = new Set<string>();
+  private ascending: HistoryEntry[] = [];
+  private state: "idle" | "loading" | "loaded" = "idle";
+  private completion: Promise<void> | undefined;
+  private pending: { text: string; timestamp: number }[] = [];
+  private listeners = new Set<() => void>();
+  private notifyTimer: ReturnType<typeof setTimeout> | undefined;
+
+  /** @param loader Fills the store from disk asynchronously; run once, on first `load()`. */
+  private readonly loader: (store: PromptHistoryStore) => Promise<void>;
+
+  constructor(loader: (store: PromptHistoryStore) => Promise<void> = async () => {}) {
+    this.loader = loader;
+  }
+
+  get loaded(): boolean {
+    return this.state === "loaded";
+  }
+
+  get loading(): boolean {
+    return this.state === "loading";
+  }
+
+  /** Starts the load if it has not started; resolves when it has finished. Never rejects. */
+  load(): Promise<void> {
+    this.completion ??= this.runLoad();
+    return this.completion;
+  }
+
+  /** Calls `listener` (throttled) when entries arrive during a load, and once more when it ends. Returns an unsubscribe. */
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  private async runLoad(): Promise<void> {
+    this.state = "loading";
+    try {
+      await this.loader(this);
+    } catch {
+      // A failed scan leaves whatever was read; history stays usable.
+    }
+    // Only now can "already stored?" be answered for prompts pi handed the editor.
+    for (const { text, timestamp } of this.pending) {
+      if (!this.has(text)) this.add(text, timestamp);
+    }
+    this.pending = [];
+    this.state = "loaded";
+    this.notify();
+  }
+
+  private notify(): void {
+    if (this.notifyTimer) clearTimeout(this.notifyTimer);
+    this.notifyTimer = undefined;
+    for (const listener of this.listeners) listener();
+  }
+
+  private scheduleNotify(): void {
+    this.notifyTimer ??= setTimeout(() => this.notify(), 50);
+  }
+
+  /**
+   * Records a prompt pi hands the editor. Until the load has finished this only
+   * queues it, because pi also replays old prompts on resume/fork and the
+   * "already stored?" answer is unknown until the files have been read.
+   */
+  record(text: string): void {
+    if (this.loaded) {
+      if (!this.has(text)) this.add(text);
+    } else {
+      this.pending.push({ text, timestamp: Date.now() });
+    }
+  }
+
+  /**
+   * Whether the prompt is already stored. Compared without newlines: pi joins a
+   * multi-text-block prompt with "" where extractText joins with "\n".
+   */
+  has(text: string): boolean {
+    return this.keys.has(dedupeKey(text));
+  }
+
+  add(text: string, timestamp: number = Date.now()): void {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+
+    const existing = this.byText.get(trimmed);
+    if (existing) {
+      existing.timestamp = Math.max(existing.timestamp, timestamp);
+    } else {
+      const entry: HistoryEntry = { text: trimmed, timestamp };
+      this.byText.set(trimmed, entry);
+      this.keys.add(dedupeKey(trimmed));
+      this.ascending.push(entry);
+    }
+
+    this.ascending.sort((a, b) => a.timestamp - b.timestamp);
+    while (this.ascending.length > MAX_HISTORY) {
+      const oldest = this.ascending.shift()!;
+      this.byText.delete(oldest.text);
+      this.keys.delete(dedupeKey(oldest.text));
+    }
+    if (this.loading) this.scheduleNotify();
+  }
+
+  /** Newest → oldest (for display and navigation). */
+  entriesDescending(): HistoryEntry[] {
+    return [...this.ascending].reverse();
+  }
+}
