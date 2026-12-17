@@ -9,6 +9,9 @@
  * results to pi-tui's own on a synthetic set. If pi-tui changes its scoring,
  * that test fails and this file follows.
  *
+ * Mirrors pi-tui 1.10.0. The peer dependency is "*", so the parity test is the
+ * guard against drift: it runs against whichever pi-tui is installed.
+ *
  * Folding is `String.prototype.toLowerCase()`, exactly what pi-tui uses, not
  * locale-aware or full Unicode case folding: it maps "İ" to two code units and
  * "Σ" to a final sigma by context, so folded text can differ in length from the
@@ -23,7 +26,9 @@ export interface FoldedMatch {
 
 /** The folding pi-tui applies to both the query and each item's text. */
 export function fold(text: string): string {
-  return text.toLowerCase();
+  const lower = text.toLowerCase();
+  // Already lowercase: hand back the original, so the stored entry holds one string, not two equal copies.
+  return lower === text ? text : lower;
 }
 
 const BOUNDARY = /[\s\-_./:]/;
