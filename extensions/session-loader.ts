@@ -7,8 +7,10 @@ import { readFile as fsReadFile, readdir, realpath, stat } from "node:fs/promise
 import { join } from "node:path";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import type { PromptHistoryStore } from "./history-store.ts";
+import { userMessageLines } from "./session-prompts.ts";
 
-export type ReadSessionFile = (file: string, signal?: AbortSignal) => Promise<string>;
+/** A session file's bytes; a string is accepted so tests can serve text. */
+export type ReadSessionFile = (file: string, signal?: AbortSignal) => Promise<string | Uint8Array>;
 
 export interface LoadOptions {
   /** Stops the load, between files and inside a file read. */
@@ -22,7 +24,7 @@ function isMissing(error: unknown): boolean {
   return (error as { code?: unknown } | null)?.code === "ENOENT";
 }
 
-const defaultReadFile: ReadSessionFile = (file, signal) => fsReadFile(file, { encoding: "utf8", signal });
+const defaultReadFile: ReadSessionFile = (file, signal) => fsReadFile(file, { signal });
 
 export type PromptExtractor = (entry: unknown) => { text: string; timestamp: number } | undefined;
 
@@ -89,9 +91,9 @@ export async function loadSessionPrompts(
   const loadFile = async (file: string): Promise<void> => {
     try {
       const content = await readFile(file, signal);
-      for (const line of content.split("\n")) {
-        // Cheap pre-filter: the store spans every project, so skip parsing non-user lines.
-        if (!line.includes('"role":"user"')) continue;
+      const bytes = typeof content === "string" ? Buffer.from(content, "utf8") : content;
+      // The store spans every project, so only lines that may be user messages are decoded and parsed.
+      for (const line of userMessageLines(bytes)) {
         let parsed: unknown;
         try {
           parsed = JSON.parse(line);
