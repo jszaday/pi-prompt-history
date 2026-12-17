@@ -22,17 +22,24 @@ export function isPelegateEnvelope(text: string): boolean {
 const USER_MARKER = Buffer.from('"user"');
 const NEWLINE = 0x0a;
 
+/** A line of a JSONL buffer as byte offsets: `start` is its first byte, `end` is just past its last, excluding the newline. */
+export interface LineSpan {
+  start: number;
+  end: number;
+}
+
 /**
- * The lines of a JSONL buffer that may hold a user message, decoded one at a time. The
- * raw bytes are searched for `"user"` and only the lines around a hit are decoded, so the
- * rest of the file is never turned into a string. The marker is deliberately looser than
+ * The lines of a JSONL buffer that may hold a user message, as byte spans. The raw bytes
+ * are searched for `"user"` and only the lines around a hit are located, so the rest of
+ * the file is never turned into a string. The marker is deliberately looser than
  * `"role":"user"`: it also matches `"role": "user"` and any key order, and it can never
  * miss a user entry, because JSON.stringify emits that literal for the role value. A hit
  * on a line that is not a user entry (a prompt that mentions it) is rejected later by
  * `extractUserPrompt`. Newline is a single byte that never occurs inside a UTF-8
- * multi-byte sequence, so cutting at it cannot split a character.
+ * multi-byte sequence, so cutting at it cannot split a character. The one scanner behind
+ * `userMessageLines` and the offset cache (history-cache.ts).
  */
-export function* userMessageLines(buffer: Uint8Array): Generator<string> {
+export function* userMessageSpans(buffer: Uint8Array): Generator<LineSpan> {
   const buf = Buffer.from(buffer.buffer, buffer.byteOffset, buffer.byteLength);
   let from = 0;
   for (;;) {
@@ -41,9 +48,15 @@ export function* userMessageLines(buffer: Uint8Array): Generator<string> {
     const start = hit === 0 ? 0 : buf.lastIndexOf(NEWLINE, hit - 1) + 1;
     const newline = buf.indexOf(NEWLINE, hit);
     const end = newline < 0 ? buf.length : newline;
-    yield buf.toString("utf8", start, end);
+    yield { start, end };
     from = end + 1;
   }
+}
+
+/** The lines of `userMessageSpans`, decoded one at a time. */
+export function* userMessageLines(buffer: Uint8Array): Generator<string> {
+  const buf = Buffer.from(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+  for (const { start, end } of userMessageSpans(buf)) yield buf.toString("utf8", start, end);
 }
 
 export function extractText(content: unknown): string {
