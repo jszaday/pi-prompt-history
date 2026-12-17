@@ -6,7 +6,7 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Fixed
 
-- Messages that pelegate delivers to a session in its `<pelegate from="` envelope (replies, peer messages, delegated task prompts) are no longer recorded as prompts you typed, so they no longer appear in search or Up/Down. Without pelegate nothing changes. Prompts that merely mention `<pelegate` are kept.
+- Messages that [pelegate](https://github.com/jszaday/pi-pelegate) delivers to a session in its `<pelegate from="` envelope (replies, peer messages, delegated task prompts) are no longer recorded as prompts you typed, so they no longer appear in search or Up/Down. Without pelegate nothing changes. Prompts that merely mention `<pelegate` are kept.
 
 ### Changed
 
