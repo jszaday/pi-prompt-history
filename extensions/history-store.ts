@@ -176,21 +176,65 @@ export class PromptHistoryStore {
 
     const existing = this.byText.get(trimmed);
     if (existing) {
-      existing.timestamp = Math.max(existing.timestamp, timestamp);
+      // A later duplicate only ever raises the time; an equal or older one changes nothing.
+      if (timestamp > existing.timestamp) {
+        this.ascending.splice(this.indexOf(existing), 1);
+        existing.timestamp = timestamp;
+        this.insertAscending(existing, this.lowerBound(timestamp));
+      }
     } else {
       const entry: HistoryEntry = { text: trimmed, timestamp };
       this.byText.set(trimmed, entry);
       this.keys.add(dedupeKey(trimmed));
-      this.ascending.push(entry);
+      // After every entry with an equal time, so ties keep arrival order (what a stable sort gave).
+      this.insertAscending(entry, this.upperBound(timestamp));
     }
 
-    this.ascending.sort((a, b) => a.timestamp - b.timestamp);
     while (this.ascending.length > MAX_HISTORY) {
       const oldest = this.ascending.shift()!;
       this.byText.delete(oldest.text);
       this.keys.delete(dedupeKey(oldest.text));
     }
     if (this.loading) this.scheduleNotify();
+  }
+
+  private insertAscending(entry: HistoryEntry, at: number): void {
+    if (at === this.ascending.length) this.ascending.push(entry);
+    else this.ascending.splice(at, 0, entry);
+  }
+
+  /** First index whose timestamp is >= `timestamp` (the array is ascending). */
+  private lowerBound(timestamp: number): number {
+    let lo = 0;
+    let hi = this.ascending.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (this.ascending[mid]!.timestamp < timestamp) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  /** First index whose timestamp is > `timestamp`. Appending (the usual case) is a single comparison. */
+  private upperBound(timestamp: number): number {
+    const n = this.ascending.length;
+    if (n === 0 || this.ascending[n - 1]!.timestamp <= timestamp) return n;
+    let lo = 0;
+    let hi = n;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (this.ascending[mid]!.timestamp <= timestamp) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  /** Position of a stored entry: binary search to its timestamp's run, then identity within the run. */
+  private indexOf(entry: HistoryEntry): number {
+    for (let i = this.lowerBound(entry.timestamp); i < this.ascending.length; i++) {
+      if (this.ascending[i] === entry) return i;
+    }
+    throw new Error("prompt-history: internal error, a stored entry is missing from the ordered list");
   }
 
   /** Newest → oldest (for display and navigation). */

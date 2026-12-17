@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
-import { PromptHistoryStore } from "../extensions/history-store.ts";
+import { MAX_HISTORY, PromptHistoryStore } from "../extensions/history-store.ts";
 
 const texts = (store: PromptHistoryStore) => store.entriesDescending().map((e) => e.text);
 
@@ -246,4 +246,107 @@ test("an unsubscribed listener is not called", async () => {
   off();
   await store.load();
   assert.equal(calls, 0);
+});
+
+// The order the store had when it re-sorted on every add: push, then a stable sort by time, then drop the oldest over the cap.
+function referenceOrder(ops: [string, number][]): [string, number][] {
+  const list: { text: string; timestamp: number }[] = [];
+  for (const [text, timestamp] of ops) {
+    const trimmed = text.trim();
+    if (!trimmed) continue;
+    const existing = list.find((e) => e.text === trimmed);
+    if (existing) existing.timestamp = Math.max(existing.timestamp, timestamp);
+    else list.push({ text: trimmed, timestamp });
+    list.sort((a, b) => a.timestamp - b.timestamp);
+    while (list.length > MAX_HISTORY) list.shift();
+  }
+  return list.reverse().map((e) => [e.text, e.timestamp]);
+}
+
+const stored = (store: PromptHistoryStore) => store.entriesDescending().map((e) => [e.text, e.timestamp]);
+
+async function loadOps(ops: [string, number][]): Promise<PromptHistoryStore> {
+  const store = new PromptHistoryStore(async (s) => {
+    for (const [text, timestamp] of ops) s.add(text, timestamp);
+  });
+  await store.load();
+  return store;
+}
+
+test("an out-of-order add lands at its time, not at the end", async () => {
+  const store = await loadOps([["b", 20], ["d", 40], ["a", 10], ["c", 30], ["e", 50]]);
+  assert.deepEqual(texts(store), ["e", "d", "c", "b", "a"]);
+});
+
+test("equal timestamps keep arrival order, the later arrival counting as newer", async () => {
+  const store = await loadOps([["first", 5], ["second", 5], ["later", 9], ["third", 5], ["fourth", 5]]);
+  assert.deepEqual(texts(store), ["later", "fourth", "third", "second", "first"]);
+});
+
+test("a duplicate with a later time moves up to its new time and past entries it now outranks", async () => {
+  const store = await loadOps([["a", 1], ["b", 2], ["c", 3], ["a", 2]]);
+  // a ties b at time 2 but was stored first, so it stays older than b.
+  assert.deepEqual(stored(store), [["c", 3], ["b", 2], ["a", 2]]);
+  const moved = await loadOps([["a", 1], ["b", 2], ["c", 3], ["a", 3]]);
+  assert.deepEqual(stored(moved), [["c", 3], ["a", 3], ["b", 2]]);
+  const past = await loadOps([["a", 1], ["b", 2], ["c", 3], ["a", 7]]);
+  assert.deepEqual(stored(past), [["a", 7], ["c", 3], ["b", 2]]);
+});
+
+test("a duplicate with an equal or older time changes neither time nor position", async () => {
+  const store = await loadOps([["a", 5], ["b", 5], ["c", 6], ["a", 5], ["b", 1]]);
+  assert.deepEqual(stored(store), [["c", 6], ["b", 5], ["a", 5]]);
+});
+
+test("a duplicate inside a run of equal times is found by identity and reordered", async () => {
+  const store = await loadOps([["a", 4], ["b", 4], ["c", 4], ["d", 4], ["b", 5]]);
+  assert.deepEqual(stored(store), [["b", 5], ["d", 4], ["c", 4], ["a", 4]]);
+});
+
+test("the cap drops the oldest entries, and among equal times the earliest arrivals", async () => {
+  const ops: [string, number][] = [];
+  for (let i = 0; i < MAX_HISTORY + 3; i++) ops.push(["p" + i, 100]);
+  const store = await loadOps(ops);
+  const kept = texts(store);
+  assert.equal(kept.length, MAX_HISTORY);
+  assert.equal(kept[0], "p" + (MAX_HISTORY + 2));
+  assert.equal(kept[kept.length - 1], "p3");
+  assert.equal(store.has("p2"), false, "an evicted prompt can be added again later");
+});
+
+test("over the cap, an entry older than everything stored is dropped at once, and an evicted prompt is forgotten", async () => {
+  const ops: [string, number][] = [];
+  for (let i = 0; i < MAX_HISTORY; i++) ops.push(["p" + i, 1000 + i]);
+  ops.push(["ancient", 1]);
+  const store = await loadOps(ops);
+  assert.equal(store.has("ancient"), false);
+  assert.equal(store.entriesDescending().length, MAX_HISTORY);
+  store.add("ancient", 20_000);
+  assert.deepEqual(stored(store).slice(0, 2), [["ancient", 20_000], ["p" + (MAX_HISTORY - 1), 1000 + MAX_HISTORY - 1]]);
+  assert.equal(store.has("p0"), false, "the cap evicted the oldest entry to make room");
+});
+
+test("a bumped duplicate survives eviction that would have dropped it at its old time", async () => {
+  const ops: [string, number][] = [["keep", 1]];
+  for (let i = 0; i < MAX_HISTORY - 1; i++) ops.push(["p" + i, 100 + i]);
+  ops.push(["keep", 99_999]);
+  ops.push(["extra", 50_000]);
+  const store = await loadOps(ops);
+  assert.equal(store.has("keep"), true);
+  assert.equal(store.has("p0"), false, "the oldest remaining entry was evicted instead");
+  assert.deepEqual(stored(store).slice(0, 2), [["keep", 99_999], ["extra", 50_000]]);
+});
+
+test("random adds in any order match the order the re-sorting store produced, with and without the cap", async () => {
+  let seed = 12345;
+  const rand = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  for (const [count, texts_, times] of [[400, 60, 25], [MAX_HISTORY + 600, MAX_HISTORY + 200, 3000]] as const) {
+    const ops: [string, number][] = [];
+    for (let i = 0; i < count; i++) ops.push(["t" + Math.floor(rand() * texts_), Math.floor(rand() * times)]);
+    const store = await loadOps(ops);
+    assert.deepEqual(stored(store), referenceOrder(ops), `count=${count}`);
+  }
 });
