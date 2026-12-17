@@ -4,6 +4,11 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Changed
+
+- Prompt history is loaded lazily on first search or Up/Down navigation instead of at session start, so sessions that never use history (such as subagents) skip the ~0.4 s scan of all session files. The first use now pays that cost.
+- The load is asynchronous. The search overlay opens immediately, shows "loading history…" and fills in as session files are read; Up/Down waits for the load to finish, then applies the queued presses. Pi no longer freezes on first use (longest event-loop stall measured on 288 MB of sessions: 11 ms, versus a ~430 ms freeze), at the cost of a longer total load (~0.84 s versus ~0.43 s).
+
 ## [0.1.0] - 2026-12-16
 
 ### Added
