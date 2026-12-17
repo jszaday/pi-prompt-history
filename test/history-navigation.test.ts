@@ -89,6 +89,35 @@ test("Up, Up, Down pressed while loading replay in order, Down included", async 
   assert.deepEqual(host.sets, ["second", "first", "second"]);
 });
 
+test("Down as the first key on an unloaded store moves the cursor and does not start the load", () => {
+  const { store } = gatedStore(["first"]);
+  const nav = new HistoryNavigator(store, fakeHost());
+  assert.equal(pressDown(nav), "left to the cursor");
+  assert.equal(store.loading, false, "the lazy load must not start");
+});
+
+test("a throwing host during the replay is contained", async () => {
+  const { store, finish } = gatedStore(["first"]);
+  const host = fakeHost();
+  host.setText = () => {
+    throw new Error("synthetic setText failure");
+  };
+  const nav = new HistoryNavigator(store, host);
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    nav.navigate("previous");
+    finish();
+    await store.load();
+    await tick();
+    await tick();
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+  assert.deepEqual(unhandled, []);
+});
+
 test("Down while loading and not browsing is not queued off the last line", () => {
   const { store } = gatedStore(["first"]);
   const nav = new HistoryNavigator(store, fakeHost());

@@ -27,10 +27,14 @@ export class HistoryNavigator {
     this.host = host;
   }
 
-  /** Whether Down on the last line should step through history rather than move the cursor. */
+  /**
+   * Whether Down on the last line should step through history rather than move
+   * the cursor: only when it would navigate, that is while browsing or behind a
+   * queued Up (so Up, Up, Down replays in order). A first Down does neither, and
+   * must not start the lazy load or swallow the cursor move.
+   */
   shouldNavigateDown(onLastLine: boolean): boolean {
-    // While the load runs every Up/Down is queued, so Up, Up, Down replays in order.
-    return (this.index > -1 || !this.store.loaded) && onLastLine;
+    return onLastLine && (this.index > -1 || this.queued.length > 0);
   }
 
   /** Leave history browsing, e.g. after any other key or an accepted search result. */
@@ -47,11 +51,17 @@ export class HistoryNavigator {
       // arrive), so wait for the load and then replay the queued presses.
       this.queued.push(direction);
       if (this.queued.length === 1) {
-        void this.store.load().then(() => {
-          const queued = this.queued;
-          this.queued = [];
-          for (const d of queued) this.navigate(d);
-        });
+        void this.store
+          .load()
+          .then(() => {
+            const queued = this.queued;
+            this.queued = [];
+            for (const d of queued) this.navigate(d);
+          })
+          .catch(() => {
+            // The host failed while applying a press; drop the rest rather than leave an unhandled rejection.
+            this.queued = [];
+          });
       }
       return;
     }
