@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Fixed
+
+- Messages that pelegate delivers to a session in its `<pelegate from="` envelope (replies, peer messages, delegated task prompts) are no longer recorded as prompts you typed, so they no longer appear in search or Up/Down. Without pelegate nothing changes. Prompts that merely mention `<pelegate` are kept.
+
 ### Changed
 
 - Prompt history is loaded lazily on first search or Up/Down navigation instead of at session start, so sessions that never use history (such as subagents) skip the scan of all session files, and the load no longer freezes pi: it is asynchronous. The search overlay opens immediately, shows "loading history…" and fills in as session files are read; Up/Down waits for the full load, then applies every queued press in order. On synthetic corpora (idle machine, warm file cache, Node 24, 5 runs each for 4 to 281 MB, measured on an earlier revision that walked the directory tree synchronously), the first results appeared in 64-67 ms on the larger two, and the longest event-loop stall was at most about 16 ms, against a 2.4-9 s freeze for a synchronous scan on first use; a 480 MB corpus stalled for about 52 ms with the current async walk and sequential reads (2-3 exploratory runs). The full load took 2-10% longer than a synchronous one on the two larger corpora. The corpora hold more prompts per byte than real sessions, so absolute times run high. Cold-cache and real-session timings were not measured.

@@ -27,37 +27,9 @@ import { basename, dirname } from "node:path";
 import { HistoryNavigator, reselect } from "./history-navigation.ts";
 import { PromptHistoryStore, type HistoryEntry } from "./history-store.ts";
 import { loadSessionPrompts } from "./session-loader.ts";
+import { extractUserPrompt } from "./session-prompts.ts";
 
 type SearchDirection = "reverse" | "forward";
-
-function extractText(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (Array.isArray(content)) {
-    return content
-      .filter(
-        (block): block is { type: "text"; text: string } =>
-          !!block && (block as { type?: string }).type === "text" && typeof (block as { text?: unknown }).text === "string",
-      )
-      .map((block) => block.text)
-      .join("\n");
-  }
-  return "";
-}
-
-function extractUserPrompt(entry: unknown): { text: string; timestamp: number } | undefined {
-  const e = entry as { type?: string; timestamp?: string; message?: { role?: string; content?: unknown; timestamp?: number } };
-  if (!e || e.type !== "message") return undefined;
-  if (!e.message || e.message.role !== "user") return undefined;
-
-  const text = extractText(e.message.content).trim();
-  if (!text) return undefined;
-
-  let timestamp = typeof e.timestamp === "string" ? Date.parse(e.timestamp) : 0;
-  if (!Number.isFinite(timestamp) || timestamp <= 0) {
-    timestamp = typeof e.message.timestamp === "number" ? e.message.timestamp : 0;
-  }
-  return { text, timestamp: Number.isFinite(timestamp) && timestamp > 0 ? timestamp : 0 };
-}
 
 /**
  * pi keeps sessions in `<agent dir>/sessions/--<encoded cwd>--/` (the cwd `/`
