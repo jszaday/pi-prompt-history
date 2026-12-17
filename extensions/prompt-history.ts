@@ -25,9 +25,8 @@ import { CustomEditor, type ExtensionAPI, type ExtensionContext, type Keybinding
 import { CURSOR_MARKER, decodeKittyPrintable, fuzzyFilter, matchesKey, truncateToWidth, visibleWidth, type EditorTheme, type Focusable, type TUI } from "@earendil-works/pi-tui";
 import { basename, dirname } from "node:path";
 import { HistoryNavigator, reselect } from "./history-navigation.ts";
-import { PromptHistoryStore, type HistoryEntry } from "./history-store.ts";
-import { loadSessionPrompts } from "./session-loader.ts";
-import { extractUserPrompt } from "./session-prompts.ts";
+import type { HistoryEntry, PromptHistoryStore } from "./history-store.ts";
+import { buildStore } from "./session-history.ts";
 
 type SearchDirection = "reverse" | "forward";
 
@@ -42,10 +41,6 @@ function resolveSessionsRoot(sessionDir: string): string {
   const parent = dirname(sessionDir);
   const looksPerCwd = name.length >= 4 && name.startsWith("--") && name.endsWith("--");
   return looksPerCwd && basename(parent) === "sessions" ? parent : sessionDir;
-}
-
-function buildStore(sessionDir: string, onProblem: (message: string) => void): PromptHistoryStore {
-  return new PromptHistoryStore((store, signal) => loadSessionPrompts(sessionDir, store, extractUserPrompt, { signal }), { onProblem });
 }
 
 class HistorySearchComponent implements Focusable {
