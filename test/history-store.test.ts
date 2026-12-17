@@ -248,6 +248,11 @@ test("an unsubscribed listener is not called", async () => {
   assert.equal(calls, 0);
 });
 
+test("each stored entry carries its text folded once, and a later duplicate keeps it", async () => {
+  const store = await loadOps([["Mixed CASE İ Σ", 1], ["Mixed CASE İ Σ", 2], ["  Plain  ", 3]]);
+  assert.deepEqual(store.entriesDescending().map((e) => [e.text, e.folded]), [["Plain", "plain"], ["Mixed CASE İ Σ", "mixed case i̇ σ"]]);
+});
+
 // The order the store had when it re-sorted on every add: push, then a stable sort by time, then drop the oldest over the cap.
 function referenceOrder(ops: [string, number][]): [string, number][] {
   const list: { text: string; timestamp: number }[] = [];

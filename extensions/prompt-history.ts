@@ -22,10 +22,11 @@
  */
 
 import { CustomEditor, type ExtensionAPI, type ExtensionContext, type KeybindingsManager, type Theme } from "@earendil-works/pi-coding-agent";
-import { CURSOR_MARKER, decodeKittyPrintable, fuzzyFilter, matchesKey, truncateToWidth, visibleWidth, type EditorTheme, type Focusable, type TUI } from "@earendil-works/pi-tui";
+import { CURSOR_MARKER, decodeKittyPrintable, matchesKey, truncateToWidth, visibleWidth, type EditorTheme, type Focusable, type TUI } from "@earendil-works/pi-tui";
 import { basename, dirname } from "node:path";
 import { HistoryNavigator, reselect } from "./history-navigation.ts";
-import type { HistoryEntry, PromptHistoryStore } from "./history-store.ts";
+import { foldedFilter } from "./fold-match.ts";
+import type { PromptHistoryStore, SearchEntry } from "./history-store.ts";
 import { buildStore } from "./session-history.ts";
 
 type SearchDirection = "reverse" | "forward";
@@ -52,9 +53,9 @@ class HistorySearchComponent implements Focusable {
   /** Whether the user has moved the selection since the last query change. */
   private userMoved = false;
   private killBuffer = "";
-  private baseEntries: HistoryEntry[];
+  private baseEntries: SearchEntry[];
   private unsubscribe: () => void;
-  private filtered: HistoryEntry[];
+  private filtered: SearchEntry[];
 
   constructor(
     private readonly theme: Theme,
@@ -227,7 +228,7 @@ class HistorySearchComponent implements Focusable {
     if (!q.trim()) {
       this.filtered = this.baseEntries;
     } else {
-      this.filtered = fuzzyFilter(this.baseEntries, q, (entry) => entry.text);
+      this.filtered = foldedFilter(this.baseEntries, q);
     }
     this.selected = this.filtered.length === 0 ? 0 : Math.min(this.selected, this.filtered.length - 1);
   }
