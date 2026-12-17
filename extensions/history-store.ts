@@ -3,11 +3,17 @@
  * be tested without pi: the loader that fills it is injected.
  */
 
+import { fold } from "./fold-match.ts";
 import { isPelegateEnvelope } from "./session-prompts.ts";
 
 export interface HistoryEntry {
   text: string;
   timestamp: number;
+}
+
+/** A stored entry: the prompt plus its case-folded text, computed once when it is added, for the search matcher. */
+export interface SearchEntry extends HistoryEntry {
+  folded: string;
 }
 
 export const MAX_HISTORY = 10_000;
@@ -26,9 +32,9 @@ export interface StoreOptions {
 
 /** Global, merged prompt history, most-recent-last internally. */
 export class PromptHistoryStore {
-  private byText = new Map<string, HistoryEntry>();
+  private byText = new Map<string, SearchEntry>();
   private keys = new Set<string>();
-  private ascending: HistoryEntry[] = [];
+  private ascending: SearchEntry[] = [];
   private state: "idle" | "loading" | "loaded" = "idle";
   private completion: Promise<void> | undefined;
   private pending: { text: string; timestamp: number }[] = [];
@@ -183,7 +189,7 @@ export class PromptHistoryStore {
         this.insertAscending(existing, this.lowerBound(timestamp));
       }
     } else {
-      const entry: HistoryEntry = { text: trimmed, timestamp };
+      const entry: SearchEntry = { text: trimmed, timestamp, folded: fold(trimmed) };
       this.byText.set(trimmed, entry);
       this.keys.add(dedupeKey(trimmed));
       // After every entry with an equal time, so ties keep arrival order (what a stable sort gave).
@@ -198,7 +204,7 @@ export class PromptHistoryStore {
     if (this.loading) this.scheduleNotify();
   }
 
-  private insertAscending(entry: HistoryEntry, at: number): void {
+  private insertAscending(entry: SearchEntry, at: number): void {
     if (at === this.ascending.length) this.ascending.push(entry);
     else this.ascending.splice(at, 0, entry);
   }
@@ -230,7 +236,7 @@ export class PromptHistoryStore {
   }
 
   /** Position of a stored entry: binary search to its timestamp's run, then identity within the run. */
-  private indexOf(entry: HistoryEntry): number {
+  private indexOf(entry: SearchEntry): number {
     for (let i = this.lowerBound(entry.timestamp); i < this.ascending.length; i++) {
       if (this.ascending[i] === entry) return i;
     }
@@ -238,7 +244,7 @@ export class PromptHistoryStore {
   }
 
   /** Newest → oldest (for display and navigation). */
-  entriesDescending(): HistoryEntry[] {
+  entriesDescending(): SearchEntry[] {
     return [...this.ascending].reverse();
   }
 }
