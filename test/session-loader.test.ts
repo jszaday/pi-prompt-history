@@ -112,7 +112,8 @@ test("the loader yields to the event loop between files, one file at a time, in 
   await store.load();
   running = false;
   assert.equal(peak, 1, "files are read one at a time");
-  assert.deepEqual(order, [...order].sort(), "files are read in directory order");
+  assert.deepEqual([...order].sort(), names.map((n) => join(dir, n)).sort(), "every file is read once");
+  assert.deepEqual(order, await collectSessionFiles(dir), "files are read in the order the walk produces them");
   for (let i = 1; i < seenAt.length; i++) {
     assert.ok(seenAt[i]! > seenAt[i - 1]!, `the event loop must turn between file ${i - 1} and ${i}`);
   }
@@ -125,6 +126,45 @@ test("a pre-aborted signal stops the directory walk", async () => {
   const controller = new AbortController();
   controller.abort();
   assert.deepEqual(await collectSessionFiles(dir, { signal: controller.signal }), []);
+});
+
+/** A signal that reads as aborted from its fourth check on, to abort inside the recursive walk. */
+function abortsOnFourthCheck(): { signal: AbortSignal; checks: () => number } {
+  let checks = 0;
+  const signal = {
+    get aborted() {
+      return ++checks > 3;
+    },
+  } as AbortSignal;
+  return { signal, checks: () => checks };
+}
+
+function treeWithOneSubdir(name: string): string {
+  const dir = join(root, name);
+  mkdirSync(join(dir, "a"), { recursive: true });
+  for (const f of ["1", "2", "3"]) writeFileSync(join(dir, "a", f + ".jsonl"), line("x" + f, 1));
+  return dir;
+}
+
+test("an abort during the walk stops the recursive call too", async () => {
+  // Checks: top entry, top loop over "a", a's entry, a's loop over its first file (aborted).
+  const dir = treeWithOneSubdir("abortdeep");
+  const { signal } = abortsOnFourthCheck();
+  assert.deepEqual(await collectSessionFiles(dir, { signal }), []);
+});
+
+test("the loader passes its signal to the walk", async () => {
+  const dir = treeWithOneSubdir("abortloader");
+  const { signal, checks } = abortsOnFourthCheck();
+  let reads = 0;
+  const readFile = async () => {
+    reads++;
+    return line("p", 1);
+  };
+  const store = new PromptHistoryStore((s) => loadSessionPrompts(dir, s, extract, { signal, readFile }));
+  await store.load();
+  assert.equal(reads, 0, "an abort inside the walk leaves no files to read");
+  assert.equal(checks(), 4);
 });
 
 /** An fs-style error with a code. */
