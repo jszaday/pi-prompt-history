@@ -23,6 +23,11 @@ export interface LoadOptions {
  */
 export const READ_CONCURRENCY = 8;
 
+/** A path that is gone (a deleted session, a dangling symlink) is not a failure. */
+function isMissing(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === "ENOENT";
+}
+
 const defaultReadFile: ReadSessionFile = (file, signal) => fsReadFile(file, { encoding: "utf8", signal });
 
 export type PromptExtractor = (entry: unknown) => { text: string; timestamp: number } | undefined;
@@ -32,7 +37,11 @@ export type PromptExtractor = (entry: unknown) => { text: string; timestamp: num
  * never blocks the event loop. Symlinked directories are followed; the visited
  * set prevents loops.
  */
-export async function collectSessionFiles(dir: string, seen: Set<string> = new Set()): Promise<string[]> {
+export async function collectSessionFiles(
+  dir: string,
+  onSkip: () => void = () => {},
+  seen: Set<string> = new Set(),
+): Promise<string[]> {
   const out: string[] = [];
   let entries;
   try {
@@ -40,7 +49,8 @@ export async function collectSessionFiles(dir: string, seen: Set<string> = new S
     if (seen.has(real)) return out;
     seen.add(real);
     entries = await readdir(dir, { withFileTypes: true });
-  } catch {
+  } catch (error) {
+    if (!isMissing(error)) onSkip();
     return out;
   }
   for (const entry of entries) {
@@ -52,12 +62,13 @@ export async function collectSessionFiles(dir: string, seen: Set<string> = new S
         const st = await stat(full);
         isDir = st.isDirectory();
         isFile = st.isFile();
-      } catch {
+      } catch (error) {
+        if (!isMissing(error)) onSkip();
         continue;
       }
     }
     if (isDir) {
-      out.push(...(await collectSessionFiles(full, seen)));
+      out.push(...(await collectSessionFiles(full, onSkip, seen)));
     } else if (isFile && entry.name.endsWith(".jsonl")) {
       out.push(full);
     }
@@ -86,11 +97,12 @@ export async function loadSessionPrompts(
         const prompt = extractUserPrompt(parsed);
         if (prompt) store.add(prompt.text, prompt.timestamp);
       }
-    } catch {
-      // Skip unreadable/removed session files.
+    } catch (error) {
+      // Skip the file, and count it unless it was deleted mid-load or the load was aborted.
+      if (!signal?.aborted && !isMissing(error)) store.noteSkippedFile();
     }
   };
-  const files = await collectSessionFiles(sessionDir);
+  const files = await collectSessionFiles(sessionDir, () => store.noteSkippedFile());
   let next = 0;
   const worker = async (): Promise<void> => {
     while (next < files.length && !signal?.aborted) {

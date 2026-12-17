@@ -72,8 +72,8 @@ function resolveSessionsRoot(sessionDir: string): string {
   return looksPerCwd && basename(parent) === "sessions" ? parent : sessionDir;
 }
 
-function buildStore(sessionDir: string): PromptHistoryStore {
-  return new PromptHistoryStore((store, signal) => loadSessionPrompts(sessionDir, store, extractUserPrompt, { signal }));
+function buildStore(sessionDir: string, onProblem: (message: string) => void): PromptHistoryStore {
+  return new PromptHistoryStore((store, signal) => loadSessionPrompts(sessionDir, store, extractUserPrompt, { signal }), { onProblem });
 }
 
 class HistorySearchComponent implements Focusable {
@@ -498,7 +498,7 @@ export default function (pi: ExtensionAPI) {
     if (ctx.mode !== "tui") return;
 
     current?.dispose();
-    const store = buildStore(resolveSessionsRoot(ctx.sessionManager.getSessionDir()));
+    const store = buildStore(resolveSessionsRoot(ctx.sessionManager.getSessionDir()), (message) => ctx.ui.notify(message, "warning"));
     current = store;
 
     ctx.ui.setEditorComponent((tui, theme, keybindings) => {

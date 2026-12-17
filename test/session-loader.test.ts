@@ -43,6 +43,7 @@ test("an aborted signal stops the load before the remaining files are read", asy
   const store = new PromptHistoryStore((s) => loadSessionPrompts(dir, s, extract, { signal: controller.signal, readFile }));
   await store.load();
   assert.equal(read.length, 1, "no file is read after the abort");
+  assert.equal(store.skippedFiles, 0, "an aborted read is not a skipped file");
 });
 
 /** Counts event-loop turns that happen while `work` runs. */
@@ -112,8 +113,37 @@ test("file reads run concurrently but never more than READ_CONCURRENCY at once",
   assert.equal(peak, READ_CONCURRENCY);
 });
 
+/** An fs-style error with a code. */
+const fsError = (code: string) => Object.assign(new Error("synthetic " + code), { code });
+
+test("unreadable files are counted as skipped; a file deleted mid-load and an abort are not", async () => {
+  const dir = join(root, "skips");
+  mkdirSync(dir, { recursive: true });
+  for (const name of ["ok", "denied", "gone"]) writeFileSync(join(dir, name + ".jsonl"), "");
+  const readFile = async (file: string) => {
+    if (file.endsWith("denied.jsonl")) throw fsError("EACCES");
+    if (file.endsWith("gone.jsonl")) throw fsError("ENOENT");
+    return line("p", 1);
+  };
+  const store = new PromptHistoryStore((s) => loadSessionPrompts(dir, s, extract, { readFile }));
+  await store.load();
+  assert.equal(store.skippedFiles, 1);
+  assert.deepEqual(store.entriesDescending().map((e) => e.text), ["p"]);
+});
+
+test("a directory that cannot be listed is counted as skipped", async () => {
+  const dir = join(root, "skipdir");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "notadir"), "");
+  // A dangling symlink is not a failure; a regular file asked to be a directory root is.
+  const store = new PromptHistoryStore((s) => loadSessionPrompts(join(dir, "notadir"), s, extract));
+  await store.load();
+  assert.equal(store.skippedFiles, 1);
+});
+
 test("a missing sessions directory loads nothing and does not throw", async () => {
   const store = new PromptHistoryStore((s) => loadSessionPrompts(join(root, "absent"), s, extract));
   await store.load();
   assert.deepEqual(store.entriesDescending(), []);
+  assert.equal(store.skippedFiles, 0, "a missing directory is not a failure");
 });

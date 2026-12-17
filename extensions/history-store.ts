@@ -18,6 +18,11 @@ export function dedupeKey(text: string): string {
 /** Fills the store; it should stop reading when `signal` aborts. */
 export type PromptLoader = (store: PromptHistoryStore, signal: AbortSignal) => Promise<void>;
 
+export interface StoreOptions {
+  /** Called at most once, when a load ended with files skipped or with a failure; the message names the cause and the action. */
+  onProblem?: (message: string) => void;
+}
+
 export class PromptHistoryStore {
   private byText = new Map<string, HistoryEntry>();
   private keys = new Set<string>();
@@ -31,10 +36,23 @@ export class PromptHistoryStore {
   /** @param loader Fills the store from disk asynchronously; run once, on first `load()`. */
   private readonly loader: PromptLoader;
   private readonly controller = new AbortController();
+  private readonly onProblem: ((message: string) => void) | undefined;
   private disposed = false;
+  private skipped = 0;
 
-  constructor(loader: PromptLoader = async () => {}) {
+  constructor(loader: PromptLoader = async () => {}, options: StoreOptions = {}) {
     this.loader = loader;
+    this.onProblem = options.onProblem;
+  }
+
+  /** Session files the loader could not read (not counting files deleted mid-load). */
+  get skippedFiles(): number {
+    return this.skipped;
+  }
+
+  /** For the loader: one session file could not be read, so its prompts are missing. */
+  noteSkippedFile(): void {
+    this.skipped++;
   }
 
   get loaded(): boolean {
@@ -74,10 +92,14 @@ export class PromptHistoryStore {
 
   private async runLoad(): Promise<void> {
     this.state = "loading";
+    let failure: unknown;
+    let failed = false;
     try {
       await this.loader(this, this.controller.signal);
-    } catch {
+    } catch (error) {
       // A failed scan leaves whatever was read; history stays usable.
+      failed = true;
+      failure = error;
     }
     // Only now can "already stored?" be answered for prompts pi handed the editor.
     for (const { text, timestamp } of this.pending) {
@@ -85,7 +107,25 @@ export class PromptHistoryStore {
     }
     this.pending = [];
     this.state = "loaded";
+    if (!this.disposed) this.reportProblem(failed, failure);
     this.notify();
+  }
+
+  private reportProblem(failed: boolean, failure: unknown): void {
+    let message: string | undefined;
+    if (failed) {
+      const cause = failure instanceof Error ? failure.message : String(failure);
+      message = `prompt-history: loading history failed (${cause}). History shows the prompts read before the failure; start a new session to retry.`;
+    } else if (this.skipped > 0) {
+      const n = this.skipped;
+      message = `prompt-history: skipped ${n} session file${n === 1 ? "" : "s"} that could not be read, so their prompts are missing from history. Check the sessions directory's permissions; the next session retries.`;
+    }
+    if (!message) return;
+    try {
+      this.onProblem?.(message);
+    } catch {
+      // A broken notice must not fail the load.
+    }
   }
 
   private notify(): void {

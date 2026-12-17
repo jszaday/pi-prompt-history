@@ -153,6 +153,80 @@ test("dispose() drops listeners, so a late end-of-load does not notify", async (
   assert.equal(calls, 0);
 });
 
+test("skipped files are reported once, with their count and what to do", async () => {
+  const problems: string[] = [];
+  const store = new PromptHistoryStore(
+    async (s) => {
+      s.add("a", 1);
+      s.noteSkippedFile();
+      s.noteSkippedFile();
+    },
+    { onProblem: (m) => problems.push(m) },
+  );
+  await store.load();
+  await store.load();
+  assert.equal(problems.length, 1);
+  assert.match(problems[0]!, /skipped 2 session files/);
+  assert.match(problems[0]!, /next session/);
+});
+
+test("a single skipped file is not pluralised", async () => {
+  const problems: string[] = [];
+  const store = new PromptHistoryStore(async (s) => s.noteSkippedFile(), { onProblem: (m) => problems.push(m) });
+  await store.load();
+  assert.match(problems[0]!, /skipped 1 session file\b/);
+});
+
+test("a clean load reports no problem", async () => {
+  const problems: string[] = [];
+  const store = new PromptHistoryStore(async (s) => s.add("a", 1), { onProblem: (m) => problems.push(m) });
+  await store.load();
+  assert.deepEqual(problems, []);
+});
+
+test("a failing loader is reported with its cause, and history keeps what was read", async () => {
+  const problems: string[] = [];
+  const store = new PromptHistoryStore(
+    async (s) => {
+      s.add("kept", 1);
+      throw new Error("synthetic disk failure");
+    },
+    { onProblem: (m) => problems.push(m) },
+  );
+  await store.load();
+  assert.equal(problems.length, 1);
+  assert.match(problems[0]!, /synthetic disk failure/);
+  assert.deepEqual(texts(store), ["kept"]);
+});
+
+test("a throwing problem handler does not break load()", async () => {
+  const store = new PromptHistoryStore(async (s) => s.noteSkippedFile(), {
+    onProblem: () => {
+      throw new Error("synthetic notify failure");
+    },
+  });
+  await store.load();
+  assert.equal(store.loaded, true);
+});
+
+test("a disposed store reports nothing", async () => {
+  const problems: string[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const store = new PromptHistoryStore(
+    async (s) => {
+      s.noteSkippedFile();
+      await gate;
+    },
+    { onProblem: (m) => problems.push(m) },
+  );
+  const done = store.load();
+  store.dispose();
+  release();
+  await done;
+  assert.deepEqual(problems, []);
+});
+
 test("an unsubscribed listener is not called", async () => {
   const store = new PromptHistoryStore();
   let calls = 0;
