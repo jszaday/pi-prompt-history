@@ -115,8 +115,11 @@ export class PromptHistoryStore {
     this.state = "loading";
     let failure: unknown;
     let failed = false;
-    // An import failure is silent by design (absent source); it never delays or fails the pi load.
-    const importing = this.importer?.(this, this.controller.signal).catch(() => {});
+    // Search-only, so nothing that waits on the load (Up/Down) may wait on it. It lands whenever it is
+    // ready and tells subscribers; a failure is silent by design (absent source) and never fails the load.
+    void this.importer?.(this, this.controller.signal)
+      .catch(() => {})
+      .then(() => this.scheduleNotify());
     try {
       await this.loader(this, this.controller.signal);
     } catch (error) {
@@ -124,7 +127,6 @@ export class PromptHistoryStore {
       failed = true;
       failure = error;
     }
-    await importing;
     // Only now can "already stored?" be answered for prompts pi handed the editor.
     for (const { text, timestamp } of this.pending) {
       if (!this.has(text)) this.add(text, timestamp);
@@ -269,7 +271,8 @@ export class PromptHistoryStore {
     } else {
       this.imported.set(trimmed, { text: trimmed, timestamp, folded: fold(trimmed), source: "claude" });
     }
-    if (this.loading) this.scheduleNotify();
+    // Also after the pi load ended: an import that lands late must reach an open search.
+    this.scheduleNotify();
   }
 
   /**

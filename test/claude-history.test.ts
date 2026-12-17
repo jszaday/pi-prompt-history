@@ -24,8 +24,10 @@ async function storeWith(path: string, pi: [string, number][] = []): Promise<Pro
   const store = new PromptHistoryStore(async (s) => {
     for (const [text, t] of pi) s.add(text, t);
   });
-  store.setImporter((sink, signal) => loadClaudeHistory(path, sink, signal));
+  let imported: Promise<void> = Promise.resolve();
+  store.setImporter((sink, signal) => (imported = loadClaudeHistory(path, sink, signal)));
   await store.load();
+  await imported; // the import no longer holds load(), so wait for it here
   return store;
 }
 
@@ -128,4 +130,33 @@ test("the import is on by default and PI_PROMPT_HISTORY_CLAUDE turns it off", ()
   assert.equal(claudeImportEnabled({}), true);
   assert.equal(claudeImportEnabled({ PI_PROMPT_HISTORY_CLAUDE: "1" }), true);
   for (const off of ["0", "false", "OFF", " no "]) assert.equal(claudeImportEnabled({ PI_PROMPT_HISTORY_CLAUDE: off }), false, off);
+});
+
+test("a slow or never-resolving import does not delay load() or Up/Down", async () => {
+  const store = new PromptHistoryStore(async (s) => s.add("from pi", 1));
+  store.setImporter(() => new Promise<void>(() => {}));
+  await store.load();
+  assert.equal(store.loaded, true);
+  const shown: string[] = [];
+  const nav = new HistoryNavigator(store, { getDraftText: () => "", setText: (t) => shown.push(t), requestRender: () => {} });
+  nav.navigate("previous");
+  assert.deepEqual(shown, ["from pi"]);
+});
+
+test("an import that finishes after the pi load reaches search and notifies subscribers", async () => {
+  let finish!: () => void;
+  const gate = new Promise<void>((r) => (finish = r));
+  const store = new PromptHistoryStore(async (s) => s.add("from pi", 1));
+  store.setImporter(async (sink) => {
+    await gate;
+    sink.addImported("late claude", 5);
+  });
+  await store.load();
+  assert.deepEqual(texts(store.searchEntriesDescending()), ["from pi"]);
+  const notified = new Promise<void>((r) => store.subscribe(r));
+  finish();
+  await notified;
+  assert.deepEqual(texts(store.searchEntriesDescending()), ["late claude", "from pi"]);
+  assert.deepEqual(texts(store.entriesDescending()), ["from pi"]);
+  store.dispose();
 });

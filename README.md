@@ -59,7 +59,7 @@ Or from a local checkout, add its path to `packages` in `~/.pi/agent/settings.js
 }
 ```
 
-There is one setting, an environment variable: set `PI_PROMPT_HISTORY_CLAUDE=0` (or `false`, `off`, `no`) to leave Claude Code's log unread. Otherwise there is no configuration.
+The Claude Code import is on by default because you asked for prompts from both tools in one search, the log is read in place and never copied, and an absent log changes nothing. It is read in the background and never delays Up/Down: prompts from the log join an open search as soon as they are read. There is one setting, an environment variable: set `PI_PROMPT_HISTORY_CLAUDE=0` (or `false`, `off`, `no`) to leave Claude Code's log unread. Otherwise there is no configuration.
 
 ## Development
 
