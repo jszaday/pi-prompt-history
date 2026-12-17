@@ -15,6 +15,9 @@ export function dedupeKey(text: string): string {
 }
 
 /** Global, merged prompt history, most-recent-last internally. */
+/** Fills the store; it should stop reading when `signal` aborts. */
+export type PromptLoader = (store: PromptHistoryStore, signal: AbortSignal) => Promise<void>;
+
 export class PromptHistoryStore {
   private byText = new Map<string, HistoryEntry>();
   private keys = new Set<string>();
@@ -26,9 +29,11 @@ export class PromptHistoryStore {
   private notifyTimer: ReturnType<typeof setTimeout> | undefined;
 
   /** @param loader Fills the store from disk asynchronously; run once, on first `load()`. */
-  private readonly loader: (store: PromptHistoryStore) => Promise<void>;
+  private readonly loader: PromptLoader;
+  private readonly controller = new AbortController();
+  private disposed = false;
 
-  constructor(loader: (store: PromptHistoryStore) => Promise<void> = async () => {}) {
+  constructor(loader: PromptLoader = async () => {}) {
     this.loader = loader;
   }
 
@@ -46,7 +51,22 @@ export class PromptHistoryStore {
     return this.completion;
   }
 
-  /** Calls `listener` (throttled) when entries arrive during a load, and once more when it ends. Returns an unsubscribe. */
+  /**
+   * Ends the store's work: aborts a running load and drops the listeners. For a
+   * store whose session is over (a new session started, or pi shut down).
+   */
+  dispose(): void {
+    this.disposed = true;
+    this.controller.abort();
+    this.listeners.clear();
+    if (this.notifyTimer) clearTimeout(this.notifyTimer);
+    this.notifyTimer = undefined;
+  }
+
+  /**
+   * Calls `listener` (throttled) when entries arrive during a load, and once
+   * more when it ends. A listener that throws is ignored. Returns an unsubscribe.
+   */
   subscribe(listener: () => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
@@ -55,7 +75,7 @@ export class PromptHistoryStore {
   private async runLoad(): Promise<void> {
     this.state = "loading";
     try {
-      await this.loader(this);
+      await this.loader(this, this.controller.signal);
     } catch {
       // A failed scan leaves whatever was read; history stays usable.
     }
@@ -71,10 +91,17 @@ export class PromptHistoryStore {
   private notify(): void {
     if (this.notifyTimer) clearTimeout(this.notifyTimer);
     this.notifyTimer = undefined;
-    for (const listener of this.listeners) listener();
+    for (const listener of this.listeners) {
+      try {
+        listener();
+      } catch {
+        // One broken subscriber must not stop the others or fail the load.
+      }
+    }
   }
 
   private scheduleNotify(): void {
+    if (this.disposed) return;
     this.notifyTimer ??= setTimeout(() => this.notify(), 50);
   }
 

@@ -29,6 +29,22 @@ test("loads user prompts from nested and symlinked session directories", async (
   assert.deepEqual(store.entriesDescending().map((e) => e.text), ["beta", "alpha"]);
 });
 
+test("an aborted signal stops the load before the remaining files are read", async () => {
+  const dir = join(root, "abort");
+  mkdirSync(dir, { recursive: true });
+  for (const name of ["a", "b", "c", "d"]) writeFileSync(join(dir, name + ".jsonl"), line("prompt " + name, 1));
+  const controller = new AbortController();
+  const read: string[] = [];
+  const readFile = async (file: string) => {
+    read.push(file);
+    controller.abort();
+    return line("prompt", 1);
+  };
+  const store = new PromptHistoryStore((s) => loadSessionPrompts(dir, s, extract, { signal: controller.signal, readFile }));
+  await store.load();
+  assert.equal(read.length, 1, "no file is read after the abort");
+});
+
 test("a missing sessions directory loads nothing and does not throw", async () => {
   const store = new PromptHistoryStore((s) => loadSessionPrompts(join(root, "absent"), s, extract));
   await store.load();

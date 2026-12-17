@@ -69,9 +69,67 @@ test("Up past the oldest prompt rolls over to the newest", async () => {
   assert.deepEqual(host.sets, ["second", "first", "second"]);
 });
 
-test("reselect keeps the selected prompt when it is still listed", () => {
+/** What the editor does for a Down key: step through history or leave it to the cursor. */
+function pressDown(nav: HistoryNavigator, onLastLine = true): "navigated" | "left to the cursor" {
+  if (!nav.shouldNavigateDown(onLastLine)) return "left to the cursor";
+  nav.navigate("next");
+  return "navigated";
+}
+
+test("Up, Up, Down pressed while loading replay in order, Down included", async () => {
+  const { store, finish } = gatedStore(["first", "second"]);
+  const host = fakeHost("draft");
+  const nav = new HistoryNavigator(store, host);
+  nav.navigate("previous");
+  nav.navigate("previous");
+  assert.equal(pressDown(nav), "navigated", "Down is queued while the load runs");
+  finish();
+  await store.load();
+  await tick();
+  assert.deepEqual(host.sets, ["second", "first", "second"]);
+});
+
+test("Down while loading and not browsing is not queued off the last line", () => {
+  const { store } = gatedStore(["first"]);
+  const nav = new HistoryNavigator(store, fakeHost());
+  assert.equal(pressDown(nav, false), "left to the cursor");
+});
+
+test("any other key clears the queued presses, so the replay does not overwrite typed text", async () => {
+  const { store, finish } = gatedStore(["first", "second"]);
+  const host = fakeHost("draft");
+  const nav = new HistoryNavigator(store, host);
+  nav.navigate("previous");
+  host.text = "draft typed meanwhile";
+  nav.reset(); // the editor calls this for any key that is not Up or Down
+  finish();
+  await store.load();
+  await tick();
+  assert.deepEqual(host.sets, []);
+  assert.equal(host.text, "draft typed meanwhile");
+});
+
+test("a press after the queue was cleared is queued and replayed once", async () => {
+  const { store, finish } = gatedStore(["first", "second"]);
+  const host = fakeHost();
+  const nav = new HistoryNavigator(store, host);
+  nav.navigate("previous");
+  nav.reset();
+  nav.navigate("previous");
+  finish();
+  await store.load();
+  await tick();
+  assert.deepEqual(host.sets, ["second"]);
+});
+
+test("reselect keeps the selected prompt when it is still listed and the user moved the selection", () => {
   const list = [{ text: "b", timestamp: 2 }, { text: "a", timestamp: 1 }];
-  assert.equal(reselect(0, "a", list), 1);
-  assert.equal(reselect(0, "gone", list), 0);
-  assert.equal(reselect(0, undefined, list), 0);
+  assert.equal(reselect(0, "a", list, true), 1);
+  assert.equal(reselect(0, "gone", list, true), 0);
+  assert.equal(reselect(0, undefined, list, true), 0);
+});
+
+test("reselect stays on the newest entry until the user moves the selection", () => {
+  const list = [{ text: "newest", timestamp: 3 }, { text: "older", timestamp: 1 }];
+  assert.equal(reselect(0, "older", list, false), 0, "an entry that streamed in above must not push the selection down");
 });

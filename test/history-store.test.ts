@@ -87,6 +87,72 @@ test("entries arriving during a load notify at most once per throttle window, an
   }
 });
 
+test("a throwing listener does not break load() or the other listeners", async () => {
+  const store = new PromptHistoryStore(async (s) => s.add("a", 1));
+  let calls = 0;
+  store.subscribe(() => {
+    throw new Error("synthetic listener failure");
+  });
+  store.subscribe(() => calls++);
+  await store.load();
+  assert.equal(store.loaded, true);
+  assert.equal(calls, 1);
+});
+
+test("a throwing listener does not break the throttled notification", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const store = new PromptHistoryStore(async (s) => {
+      s.add("a", 1);
+      await gate;
+    });
+    let calls = 0;
+    store.subscribe(() => {
+      throw new Error("synthetic listener failure");
+    });
+    store.subscribe(() => calls++);
+    const done = store.load();
+    await Promise.resolve();
+    assert.doesNotThrow(() => mock.timers.tick(50));
+    assert.equal(calls, 1);
+    release();
+    await done;
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("dispose() aborts the loader's signal", async () => {
+  let seen: AbortSignal | undefined;
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const store = new PromptHistoryStore(async (_s, signal) => {
+    seen = signal;
+    await gate;
+  });
+  const done = store.load();
+  assert.equal(seen?.aborted, false, "the signal is live while the load runs");
+  store.dispose();
+  assert.equal(seen?.aborted, true);
+  release();
+  await done;
+});
+
+test("dispose() drops listeners, so a late end-of-load does not notify", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const store = new PromptHistoryStore(async () => gate);
+  let calls = 0;
+  store.subscribe(() => calls++);
+  const done = store.load();
+  store.dispose();
+  release();
+  await done;
+  assert.equal(calls, 0);
+});
+
 test("an unsubscribed listener is not called", async () => {
   const store = new PromptHistoryStore();
   let calls = 0;

@@ -4,9 +4,20 @@
  */
 
 import { readdirSync, realpathSync, statSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { readFile as fsReadFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { PromptHistoryStore } from "./history-store.ts";
+
+export type ReadSessionFile = (file: string, signal?: AbortSignal) => Promise<string>;
+
+export interface LoadOptions {
+  /** Stops the load, between files and inside a file read. */
+  signal?: AbortSignal;
+  /** Replaces the file reader (tests). */
+  readFile?: ReadSessionFile;
+}
+
+const defaultReadFile: ReadSessionFile = (file, signal) => fsReadFile(file, { encoding: "utf8", signal });
 
 export type PromptExtractor = (entry: unknown) => { text: string; timestamp: number } | undefined;
 
@@ -49,10 +60,12 @@ export async function loadSessionPrompts(
   sessionDir: string,
   store: PromptHistoryStore,
   extractUserPrompt: PromptExtractor,
+  { signal, readFile = defaultReadFile }: LoadOptions = {},
 ): Promise<void> {
   for (const file of collectSessionFiles(sessionDir)) {
+    if (signal?.aborted) return;
     try {
-      const content = await readFile(file, "utf8");
+      const content = await readFile(file, signal);
       for (const line of content.split("\n")) {
         // Cheap pre-filter: the store spans every project, so skip parsing non-user lines.
         if (!line.includes('"role":"user"')) continue;

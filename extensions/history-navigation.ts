@@ -29,11 +29,14 @@ export class HistoryNavigator {
 
   /** Whether Down on the last line should step through history rather than move the cursor. */
   shouldNavigateDown(onLastLine: boolean): boolean {
-    return this.index > -1 && onLastLine;
+    // While the load runs every Up/Down is queued, so Up, Up, Down replays in order.
+    return (this.index > -1 || !this.store.loaded) && onLastLine;
   }
 
   /** Leave history browsing, e.g. after any other key or an accepted search result. */
   reset(): void {
+    // Queued presses belong to the keys before this one; replaying them would overwrite what was typed since.
+    this.queued = [];
     this.index = -1;
     this.draft = "";
   }
@@ -73,10 +76,14 @@ export class HistoryNavigator {
 }
 
 /**
- * Selection index after the entry list changed. `current` is already clamped
- * to the new list; keep the same prompt selected when it is still listed.
+ * Selection index after the entry list changed. Until the user moves the
+ * selection it stays on the first (newest or best) entry, so Enter during a
+ * load takes the newest prompt even as newer entries stream in. After a move,
+ * the same prompt stays selected when it is still listed; `current` is already
+ * clamped to the new list.
  */
-export function reselect(current: number, selectedText: string | undefined, filtered: HistoryEntry[]): number {
+export function reselect(current: number, selectedText: string | undefined, filtered: HistoryEntry[], userMoved: boolean): number {
+  if (!userMoved) return 0;
   if (selectedText === undefined) return current;
   const at = filtered.findIndex((e) => e.text === selectedText);
   return at >= 0 ? at : current;

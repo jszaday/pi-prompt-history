@@ -73,7 +73,7 @@ function resolveSessionsRoot(sessionDir: string): string {
 }
 
 function buildStore(sessionDir: string): PromptHistoryStore {
-  return new PromptHistoryStore((store) => loadSessionPrompts(sessionDir, store, extractUserPrompt));
+  return new PromptHistoryStore((store, signal) => loadSessionPrompts(sessionDir, store, extractUserPrompt, { signal }));
 }
 
 class HistorySearchComponent implements Focusable {
@@ -82,6 +82,8 @@ class HistorySearchComponent implements Focusable {
   private query = "";
   private cursor = 0;
   private selected = 0;
+  /** Whether the user has moved the selection since the last query change. */
+  private userMoved = false;
   private killBuffer = "";
   private baseEntries: HistoryEntry[];
   private unsubscribe: () => void;
@@ -103,7 +105,7 @@ class HistorySearchComponent implements Focusable {
       const selectedText = this.filtered[this.selected]?.text;
       this.baseEntries = this.store.entriesDescending();
       this.updateFilter();
-      this.selected = reselect(this.selected, selectedText, this.filtered);
+      this.selected = reselect(this.selected, selectedText, this.filtered, this.userMoved);
       this.requestRender();
     });
     void this.store.load();
@@ -248,6 +250,7 @@ class HistorySearchComponent implements Focusable {
 
   private afterQueryChange(): void {
     this.selected = 0;
+    this.userMoved = false;
     this.updateFilter();
     this.requestRender();
   }
@@ -274,6 +277,7 @@ class HistorySearchComponent implements Focusable {
       next = Math.max(0, Math.min(this.filtered.length - 1, next));
     }
     this.selected = next;
+    this.userMoved = true;
     this.requestRender();
   }
 
@@ -349,7 +353,10 @@ class HistorySearchComponent implements Focusable {
 
   invalidate(): void {}
 
-  dispose(): void {}
+  dispose(): void {
+    // pi may tear the overlay down without a key press; do not leave the store holding this component.
+    this.unsubscribe();
+  }
 }
 
 class PromptHistoryEditor extends CustomEditor {
@@ -479,10 +486,20 @@ function openSearch(
 }
 
 export default function (pi: ExtensionAPI) {
+  let current: PromptHistoryStore | undefined;
+
+  // A new session builds its own store; the old one must stop reading files.
+  pi.on("session_shutdown", () => {
+    current?.dispose();
+    current = undefined;
+  });
+
   pi.on("session_start", (_event, ctx) => {
     if (ctx.mode !== "tui") return;
 
+    current?.dispose();
     const store = buildStore(resolveSessionsRoot(ctx.sessionManager.getSessionDir()));
+    current = store;
 
     ctx.ui.setEditorComponent((tui, theme, keybindings) => {
       const editor = new PromptHistoryEditor(tui, theme, keybindings, store);
