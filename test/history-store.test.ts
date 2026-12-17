@@ -61,6 +61,18 @@ test("a prompt recorded after the load is added once", async () => {
   assert.deepEqual(texts(store), ["fresh"]);
 });
 
+test("a pelegate envelope recorded by a resume, fork or tree replay is not added, before or after the load", async () => {
+  const envelope = '<pelegate from="agent-a">\nsynthetic message</pelegate>';
+  const store = new PromptHistoryStore(async (s) => s.add("typed prompt", 1));
+  store.record(envelope);
+  await store.load();
+  assert.deepEqual(texts(store), ["typed prompt"], "recorded during the load");
+  store.record(envelope);
+  store.record("  \n" + envelope);
+  store.record("mentions <pelegate mid-text");
+  assert.deepEqual(texts(store), ["mentions <pelegate mid-text", "typed prompt"], "recorded after the load; only the mid-text mention is kept");
+});
+
 test("entries arriving during a load notify at most once per throttle window, and once more at the end", async () => {
   mock.timers.enable({ apis: ["setTimeout"] });
   try {

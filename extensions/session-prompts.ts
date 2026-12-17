@@ -13,6 +13,11 @@
  */
 export const PELEGATE_ENVELOPE_PREFIX = '<pelegate from="';
 
+/** Whether the text is a pelegate inter-agent envelope (leading whitespace ignored). */
+export function isPelegateEnvelope(text: string): boolean {
+  return text.trim().startsWith(PELEGATE_ENVELOPE_PREFIX);
+}
+
 export function extractText(content: unknown): string {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
@@ -41,7 +46,7 @@ export function extractUserPrompt(entry: unknown): { text: string; timestamp: nu
   const text = extractText(e.message.content).trim();
   if (!text) return undefined;
 
-  if (text.startsWith(PELEGATE_ENVELOPE_PREFIX)) return undefined;
+  if (isPelegateEnvelope(text)) return undefined;
 
   let timestamp = typeof e.timestamp === "string" ? Date.parse(e.timestamp) : 0;
   if (!Number.isFinite(timestamp) || timestamp <= 0) {

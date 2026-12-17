@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { extractUserPrompt } from "../extensions/session-prompts.ts";
+import { extractUserPrompt, isPelegateEnvelope } from "../extensions/session-prompts.ts";
 
 const msg = (text: string, id: string) => ({
   type: "message",
@@ -41,4 +41,13 @@ test("a pelegate envelope is not a user prompt, with or without leading whitespa
 
 test("a custom_message entry is skipped", () => {
   assert.equal(extractUserPrompt(session[3]), undefined);
+});
+
+// PromptHistoryStore.record (history-store.ts) uses this same predicate; its own test covers the live path.
+test("isPelegateEnvelope matches envelopes, padded or not, and nothing else", () => {
+  assert.equal(isPelegateEnvelope('<pelegate from="agent-a">\nsynthetic</pelegate>'), true);
+  assert.equal(isPelegateEnvelope('  \n<pelegate from="agent-b">\nsynthetic'), true);
+  assert.equal(isPelegateEnvelope("fix the flaky test"), false);
+  assert.equal(isPelegateEnvelope("why does <pelegate show up mid-text"), false);
+  assert.equal(isPelegateEnvelope(""), false);
 });
