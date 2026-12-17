@@ -18,6 +18,34 @@ export function isPelegateEnvelope(text: string): boolean {
   return text.trim().startsWith(PELEGATE_ENVELOPE_PREFIX);
 }
 
+/** Bytes of `"user"`, the one token every user-role entry holds, whatever the JSON spacing or key order. */
+const USER_MARKER = Buffer.from('"user"');
+const NEWLINE = 0x0a;
+
+/**
+ * The lines of a JSONL buffer that may hold a user message, decoded one at a time. The
+ * raw bytes are searched for `"user"` and only the lines around a hit are decoded, so the
+ * rest of the file is never turned into a string. The marker is deliberately looser than
+ * `"role":"user"`: it also matches `"role": "user"` and any key order, and it can never
+ * miss a user entry, because JSON.stringify emits that literal for the role value. A hit
+ * on a line that is not a user entry (a prompt that mentions it) is rejected later by
+ * `extractUserPrompt`. Newline is a single byte that never occurs inside a UTF-8
+ * multi-byte sequence, so cutting at it cannot split a character.
+ */
+export function* userMessageLines(buffer: Uint8Array): Generator<string> {
+  const buf = Buffer.from(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+  let from = 0;
+  for (;;) {
+    const hit = buf.indexOf(USER_MARKER, from);
+    if (hit < 0) return;
+    const start = hit === 0 ? 0 : buf.lastIndexOf(NEWLINE, hit - 1) + 1;
+    const newline = buf.indexOf(NEWLINE, hit);
+    const end = newline < 0 ? buf.length : newline;
+    yield buf.toString("utf8", start, end);
+    from = end + 1;
+  }
+}
+
 export function extractText(content: unknown): string {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
