@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { PromptHistoryStore } from "../extensions/history-store.ts";
-import { loadSessionPrompts } from "../extensions/session-loader.ts";
+import { collectSessionFiles, loadSessionPrompts } from "../extensions/session-loader.ts";
 
 const root = mkdtempSync(join(tmpdir(), "prompt-history-test-"));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -43,6 +43,53 @@ test("an aborted signal stops the load before the remaining files are read", asy
   const store = new PromptHistoryStore((s) => loadSessionPrompts(dir, s, extract, { signal: controller.signal, readFile }));
   await store.load();
   assert.equal(read.length, 1, "no file is read after the abort");
+});
+
+/** Counts event-loop turns that happen while `work` runs. */
+async function loopTurnsDuring(work: () => Promise<unknown>): Promise<number> {
+  let turns = 0;
+  let running = true;
+  const spin = () => {
+    turns++;
+    if (running) setImmediate(spin);
+  };
+  setImmediate(spin);
+  await work();
+  running = false;
+  return turns;
+}
+
+test("walking the tree does not block the event loop", async () => {
+  const dir = join(root, "wide");
+  for (let i = 0; i < 40; i++) {
+    mkdirSync(join(dir, "p" + i), { recursive: true });
+    writeFileSync(join(dir, "p" + i, "s.jsonl"), line("x" + i, i));
+  }
+  let files: string[] = [];
+  const turns = await loopTurnsDuring(async () => {
+    files = await collectSessionFiles(dir);
+  });
+  assert.equal(files.length, 40);
+  assert.ok(turns > 0, "the event loop must turn while the walk runs");
+});
+
+test("the walk follows a symlink loop once", async () => {
+  const dir = join(root, "loop");
+  mkdirSync(join(dir, "a"), { recursive: true });
+  writeFileSync(join(dir, "a", "s.jsonl"), line("x", 1));
+  symlinkSync(dir, join(dir, "a", "back"));
+  assert.deepEqual(await collectSessionFiles(dir), [join(dir, "a", "s.jsonl")]);
+});
+
+test("the loader yields to the event loop after every file", async () => {
+  const dir = join(root, "many");
+  mkdirSync(dir, { recursive: true });
+  const count = 20;
+  for (let i = 0; i < count; i++) writeFileSync(join(dir, i + ".jsonl"), "");
+  const readFile = async () => line("p", 1); // resolves without real I/O, so only an explicit yield lets the loop turn
+  const store = new PromptHistoryStore((s) => loadSessionPrompts(dir, s, extract, { readFile }));
+  const turns = await loopTurnsDuring(() => store.load());
+  assert.ok(turns >= count - 1, `expected at least ${count - 1} loop turns, saw ${turns}`);
 });
 
 test("a missing sessions directory loads nothing and does not throw", async () => {

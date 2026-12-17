@@ -3,9 +3,9 @@
  * extractor that turns a session entry into a prompt is passed in.
  */
 
-import { readdirSync, realpathSync, statSync } from "node:fs";
-import { readFile as fsReadFile } from "node:fs/promises";
+import { readFile as fsReadFile, readdir, realpath, stat } from "node:fs/promises";
 import { join } from "node:path";
+import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import type { PromptHistoryStore } from "./history-store.ts";
 
 export type ReadSessionFile = (file: string, signal?: AbortSignal) => Promise<string>;
@@ -21,16 +21,19 @@ const defaultReadFile: ReadSessionFile = (file, signal) => fsReadFile(file, { en
 
 export type PromptExtractor = (entry: unknown) => { text: string; timestamp: number } | undefined;
 
-export function collectSessionFiles(dir: string, seen: Set<string> = new Set()): string[] {
+/**
+ * Every `*.jsonl` file under `dir`, found with async fs calls so a large tree
+ * never blocks the event loop. Symlinked directories are followed; the visited
+ * set prevents loops.
+ */
+export async function collectSessionFiles(dir: string, seen: Set<string> = new Set()): Promise<string[]> {
   const out: string[] = [];
-  let real: string;
   let entries;
   try {
-    real = realpathSync(dir);
-    // Symlinked directories are followed; the visited set prevents loops.
+    const real = await realpath(dir);
     if (seen.has(real)) return out;
     seen.add(real);
-    entries = readdirSync(dir, { withFileTypes: true });
+    entries = await readdir(dir, { withFileTypes: true });
   } catch {
     return out;
   }
@@ -40,7 +43,7 @@ export function collectSessionFiles(dir: string, seen: Set<string> = new Set()):
     let isFile = entry.isFile();
     if (entry.isSymbolicLink()) {
       try {
-        const st = statSync(full);
+        const st = await stat(full);
         isDir = st.isDirectory();
         isFile = st.isFile();
       } catch {
@@ -48,7 +51,7 @@ export function collectSessionFiles(dir: string, seen: Set<string> = new Set()):
       }
     }
     if (isDir) {
-      out.push(...collectSessionFiles(full, seen));
+      out.push(...(await collectSessionFiles(full, seen)));
     } else if (isFile && entry.name.endsWith(".jsonl")) {
       out.push(full);
     }
@@ -62,7 +65,7 @@ export async function loadSessionPrompts(
   extractUserPrompt: PromptExtractor,
   { signal, readFile = defaultReadFile }: LoadOptions = {},
 ): Promise<void> {
-  for (const file of collectSessionFiles(sessionDir)) {
+  for (const file of await collectSessionFiles(sessionDir)) {
     if (signal?.aborted) return;
     try {
       const content = await readFile(file, signal);
@@ -81,5 +84,7 @@ export async function loadSessionPrompts(
     } catch {
       // Skip unreadable/removed session files.
     }
+    // Parsing a file is synchronous; let input and rendering run between files.
+    await yieldToEventLoop();
   }
 }
