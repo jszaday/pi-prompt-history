@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { MAX_HISTORY, PromptHistoryStore } from "../extensions/history-store.ts";
 
 const texts = (store: PromptHistoryStore) => store.entriesDescending().map((e) => e.text);
@@ -251,6 +253,30 @@ test("an unsubscribed listener is not called", async () => {
 test("each stored entry carries its text folded once, and a later duplicate keeps it", async () => {
   const store = await loadOps([["Mixed CASE İ Σ", 1], ["Mixed CASE İ Σ", 2], ["  Plain  ", 3]]);
   assert.deepEqual(store.entriesDescending().map((e) => [e.text, e.folded]), [["Plain", "plain"], ["Mixed CASE İ Σ", "mixed case i̇ σ"]]);
+});
+
+// Strings are compared by value, so sharing cannot be seen with ===; the heap shows it.
+test("an already-lowercase prompt shares its text with the folded copy instead of doubling it", async () => {
+  setFlagsFromString("--expose-gc");
+  const gc = runInNewContext("gc") as () => void;
+  const COUNT = 20;
+  const SIZE = 1_000_000;
+  const texts: string[] = [];
+  for (let i = 0; i < COUNT; i++) {
+    const text = "p" + i + "a".repeat(SIZE);
+    text.indexOf("z"); // flatten the concatenation so it is one buffer
+    texts.push(text);
+  }
+  gc();
+  const before = process.memoryUsage().heapUsed;
+  const store = new PromptHistoryStore();
+  for (let i = 0; i < COUNT; i++) store.add(texts[i]!, i);
+  gc();
+  const added = process.memoryUsage().heapUsed - before;
+  assert.equal(store.entriesDescending().length, COUNT);
+  assert.ok(store.entriesDescending().every((e) => e.folded === e.text));
+  // A second copy would add COUNT * SIZE = 20 MB; sharing adds only the entries and map keys.
+  assert.ok(added < (COUNT * SIZE) / 4, `added ${added} bytes of heap for ${COUNT} lowercase prompts of ${SIZE} characters`);
 });
 
 // The order the store had when it re-sorted on every add: push, then a stable sort by time, then drop the oldest over the cap.
