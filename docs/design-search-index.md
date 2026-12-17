@@ -6,11 +6,11 @@ Terms. A **prompt** is the text of one `role: "user"` message in a session file.
 
 ## 1. Uncertainty ledger
 
-Ranked by impact on the design. Retired: settled; scheduled: experiment named; accepted: safe to carry.
+Ranked by design impact.
 
 | Unknown | Why it matters | Status | Evidence or scheduled experiment |
 |---|---|---|---|
-| Keep or remove the 10,000-prompt cap | Decides whether steps 6 and 7 are needed at all | Owner decision | The cap bounds memory and per-keystroke work; removing it makes the whole history searchable (step 5) |
+| Keep or remove the 10,000-prompt cap | Decides whether steps 6 and 7 are needed at all | Maintainer decision | The cap bounds memory and per-keystroke work; removing it makes the whole history searchable (step 5) |
 | Keystroke cost at 10,000 prompts (capped) | Whether the capped store meets a 16 ms frame | Scheduled | Not measured. `TBD: P3 at 10,000 prompts, expected median about 8 ms and slowest queries about 100 ms, scaling the 35,675-prompt figures by 0.28 since cost tracks total characters` |
 | Keystroke cost at 35,675 prompts (uncapped) | Whether the full history needs a query structure | Measured | Folded-text scan: median 29 ms, p99 315 ms (n=72, real-tiled text, clean); rare-letter queries median 106 ms, max 399 ms. Bitmap and reuse do not help |
 | Memory (uncapped) | An in-heap store may be too large | Scheduled | Synthetic ASCII: 437 MiB heap uncapped, 129 MiB capped. Real text costs about 3.5 bytes per character (V8 stores non-ASCII strings as two-byte). `TBD: uncapped heap on non-ASCII text at 8.2 GB, expected about 1.7 GB (3.5 bytes times 473.5 M characters)` |
@@ -72,7 +72,7 @@ The lazy, asynchronous loader is the frame later steps plug into. Acceptance: a 
 
 Variable: the admitted prompt set. Expected: 14 prompts (1.07%) leave the local history; load time unchanged. Falsifier: a typed prompt starting with the tag, or missed chatter above 1% of prompts. Section 4.1 has the rule and contract.
 
-### Step 2: a per-file append cache (owner decision)
+### Step 2: a per-file append cache (maintainer decision)
 
 Each session file's extracted prompts are saved under a key modelled on a git index entry [3]: path, inode, size, modification time, the offset past the last complete line, and a hash of the first 4 KiB. A warm start lists directories and stats every file: an unchanged key reuses cached prompts; a larger size with the same inode and head hash reads only bytes after the saved offset; a smaller size, new inode or changed head re-reads the file; a missing file drops its prompts. The head hash is read only when the stat changed (reading it for every file costs 0.7 s at 8.2 GB), and an entry modified within the clock granularity of the cache write is treated as changed, per git's racy-timestamp rule [3]. Variable: where prompts come from on a warm start.
 
@@ -97,9 +97,9 @@ A separate step, not folded into step 2, so the cache and the prefilter are meas
 
 The current matcher lowercases every prompt on every keystroke, which dominates on two-byte text. Storing folded text beside the original cuts the P3 median from 19.9 to 1.08 ms locally (n=288 keystrokes) and from 558 to 29 ms at 35,675 prompts (n=72). Variable: the text the matcher reads. Two other proposals were measured and dropped: a 64-bit character bitmap per prompt rejects almost nothing, because a 14 k-character average prompt holds nearly every letter (the mask scan is 0.2 ms of about 30 ms per keystroke); and reusing the previous result set saves nothing, because a short subsequence query matches 70-95% of prompts. Content deduplication already exists in the store, and duplicates are 4% of local prompts. Falsifier: folded matching less than 2x faster than the current matcher at median on real text at 10,000 or more prompts.
 
-### Step 5: keep or remove the 10,000-prompt cap (owner decision)
+### Step 5: keep or remove the 10,000-prompt cap (maintainer decision)
 
-The store keeps the newest 10,000 prompts. Variable: how many prompts are resident and searched. With the cap, the claims that hold are a 129 MiB heap on synthetic text (about 0.46 GB expected on real text at 3.5 bytes per character) and the keystroke placeholder in section 1 (median about 8 ms expected); steps 6 and 7 are then likely unnecessary. Only without the cap do the 35,675-prompt keystroke figures, the 1.7 GB memory estimate and the case for steps 6 and 7 apply. Loading is unaffected either way, since the newest prompts can lie in any file. Recommendation: keep the cap until steps 2-4 ship and the 10,000-prompt measurement is in. Falsifier for keeping it: users reporting misses for prompts older than the newest 10,000, or the capped slowest query above 100 ms.
+Variable: how many prompts are resident and searched (today the newest 10,000). With the cap, the claims that hold are a 129 MiB heap on synthetic text (about 0.46 GB expected on real text at 3.5 bytes per character) and the keystroke placeholder in section 1 (median about 8 ms expected); steps 6-7 are then likely unneeded. Only without the cap do the 35,675-prompt keystroke figures, the 1.7 GB memory estimate and the case for steps 6 and 7 apply. Loading is unaffected either way. Recommendation: keep the cap until steps 2-4 ship and it is measured. Falsifier for keeping it: users reporting misses for prompts older than the newest 10,000, or the capped slowest query above the threshold in `TBD: slowest capped query and its run-to-run spread, expected about 100 ms; threshold the larger of a multiple of that spread and the smallest significant delay`.
 
 ### Step 6: an uncapped query path (only if step 5 removes the cap)
 
@@ -129,7 +129,7 @@ Each candidate is judged against the repository's policy of no runtime dependenc
 
 Table 5. Dependency and build candidates.
 
-| Candidate | Verdict | Size | Maintenance | Portability | Build step | Licence | Benefit | Owner |
+| Candidate | Verdict | Size | Maintenance | Portability | Build step | Licence | Benefit | Maintainer |
 |---|---|---|---|---|---|---|---|---|
 | `node:sqlite` FTS5 trigram | Adopt candidate, step 7 | Built in | Node core, experimental | FTS5 from 22.16 | None | MIT, public domain | `TBD: P4 p99 and memory at 8.2 GB, expected 5-50 ms and flat memory` | Yes |
 | MiniSearch 7.2.0, FlexSearch 0.8.212, Orama 3.1.18 | Reject | 0.8, 2.3, 2.2 MB | Active | Pure JS | None | MIT, Apache-2.0 | Word search, not subsequence; index in the heap | Yes |
@@ -151,11 +151,11 @@ Table 6. Decisions.
 | Decision | Reason | Falsifier |
 |---|---|---|
 | Cache before indexing | P1, P2: load cost is ingest; warm start 27x faster locally, 47x at 8.2 GB (noisy) | Nothing-changed warm start above 1 s at 8.2 GB on an idle machine |
-| Write the cache to disk (owner decision) | Only way to avoid re-reading 8.2 GB per start | Offset-only warm start within 2x of the full cache |
+| Write the cache to disk (maintainer decision) | Only way to avoid re-reading 8.2 GB per start | Offset-only warm start within 2x of the full cache |
 | Land #9 and #10 as the shell | Separates when loading happens from what it does | #10 stall above 50 ms or total above 1.5x the baseline at 8.2 GB |
 | Envelope-tag chatter filter | The only in-file marker; fails open | A typed prompt starting with the tag, or missed chatter above 1% |
 | Fold case; no bitmap or result reuse | P3: folding 19x; bitmap and reuse within noise | Folding under 2x, or bitmap or reuse cutting the folded median by 25% or more on a corpus of short prompts |
-| Keep the 10,000-prompt cap for now (owner decision) | Bounds memory and keystroke work | Misses reported for older prompts, or capped slowest query above 100 ms |
+| Keep the 10,000-prompt cap for now (maintainer decision) | Bounds memory and keystroke work | Misses reported for older prompts, or capped slowest query above the step 5 threshold |
 | If uncapped: sliced matching first, then a worker | Keeps subsequence semantics and input responsive | `TBD: stall and completion at 35,675 prompts, expected under 16 ms and 300-400 ms; a stall above 16 ms moves to the worker` |
 | If uncapped: FTS5 for memory | Built in, page-cache-bounded memory | `TBD: P4 p99 at 8.2 GB, expected 5-50 ms; above 100 ms or a database over 4x the text drops it` |
 | No Bloom or hierarchical filters | P6: median 44% pruning at length 3 (real), 55% at 8.2 GB | Median above 75% for length 3-4 hit queries on a real 8.2 GB corpus |
