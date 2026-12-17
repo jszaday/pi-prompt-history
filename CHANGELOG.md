@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Changed
+
+- Prompt history is loaded lazily on first search or Up/Down navigation instead of at session start, so sessions that never use history (such as subagents) skip the ~0.4 s scan of all session files. The first use now pays that cost.
+
 ## [0.1.0] - 2026-12-16
 
 ### Added

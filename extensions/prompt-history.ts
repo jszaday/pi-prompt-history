@@ -12,9 +12,11 @@
  * - The search overlay supports full Emacs editing keys:
  *     C-a C-e C-b C-f C-h C-d C-u C-k C-w C-y, C-g/Esc cancel, Enter accept.
  *
- * The merged store is built from the session files on session start (pi's
- * own editor history is not seeded; this extension navigates the store
- * itself), and newly submitted prompts are added back into the store.
+ * The merged store is built lazily from the session files on first use (first
+ * search or Up/Down history navigation), so sessions that never touch history
+ * (e.g. subagents) pay no startup cost. Pi's own editor history is not seeded;
+ * this extension navigates the store itself, and newly submitted prompts are
+ * added back into the store.
  */
 
 import { CustomEditor, type ExtensionAPI, type ExtensionContext, type KeybindingsManager, type Theme } from "@earendil-works/pi-coding-agent";
@@ -40,6 +42,34 @@ class PromptHistoryStore {
   private byText = new Map<string, HistoryEntry>();
   private keys = new Set<string>();
   private ascending: HistoryEntry[] = [];
+  private loaded = false;
+  private pending: { text: string; timestamp: number }[] = [];
+
+  /** @param loader Fills the store from disk; run once, on first read. */
+  constructor(private readonly loader: (store: PromptHistoryStore) => void = () => {}) {}
+
+  /**
+   * Records a prompt pi hands the editor. Before the first load this only
+   * queues it, because pi also replays old prompts on resume/fork and the
+   * "already stored?" answer is unknown until the files have been read.
+   */
+  record(text: string): void {
+    if (this.loaded) {
+      if (!this.has(text)) this.add(text);
+    } else {
+      this.pending.push({ text, timestamp: Date.now() });
+    }
+  }
+
+  private ensureLoaded(): void {
+    if (this.loaded) return;
+    this.loaded = true;
+    this.loader(this);
+    for (const { text, timestamp } of this.pending) {
+      if (!this.has(text)) this.add(text, timestamp);
+    }
+    this.pending = [];
+  }
 
   /**
    * Whether the prompt is already stored. Compared without newlines: pi joins a
@@ -73,6 +103,7 @@ class PromptHistoryStore {
 
   /** Newest → oldest (for display and navigation). */
   entriesDescending(): HistoryEntry[] {
+    this.ensureLoaded();
     return [...this.ascending].reverse();
   }
 }
@@ -155,7 +186,10 @@ function resolveSessionsRoot(sessionDir: string): string {
 }
 
 function buildStore(sessionDir: string): PromptHistoryStore {
-  const store = new PromptHistoryStore();
+  return new PromptHistoryStore((store) => loadSessionPrompts(sessionDir, store));
+}
+
+function loadSessionPrompts(sessionDir: string, store: PromptHistoryStore): void {
   for (const file of collectSessionFiles(sessionDir)) {
     try {
       const content = readFileSync(file, "utf8");
@@ -175,7 +209,6 @@ function buildStore(sessionDir: string): PromptHistoryStore {
       // Skip unreadable/removed session files.
     }
   }
-  return store;
 }
 
 class HistorySearchComponent implements Focusable {
@@ -461,7 +494,7 @@ class PromptHistoryEditor extends CustomEditor {
     // pi replays addToHistory on resume/fork/tree navigation; stamping those
     // with the current time would reorder old prompts above newer ones. Only
     // prompts the store has not seen are new.
-    if (!this.store.has(text)) this.store.add(text);
+    this.store.record(text);
   }
 
   override handleInput(data: string): void {
