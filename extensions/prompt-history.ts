@@ -14,14 +14,17 @@
  *
  * The merged store is built lazily from the session files on first use (first
  * search or Up/Down history navigation), so sessions that never touch history
- * (e.g. subagents) pay no startup cost. Pi's own editor history is not seeded;
- * this extension navigates the store itself, and newly submitted prompts are
- * added back into the store.
+ * (e.g. subagents) pay no startup cost. The load is asynchronous: the search
+ * overlay opens at once and fills in as files are read, and Up/Down waits for
+ * the load to finish. Pi's own editor history is not seeded; this extension
+ * navigates the store itself, and newly submitted prompts are added back into
+ * the store.
  */
 
 import { CustomEditor, type ExtensionAPI, type ExtensionContext, type KeybindingsManager, type Theme } from "@earendil-works/pi-coding-agent";
 import { CURSOR_MARKER, decodeKittyPrintable, fuzzyFilter, matchesKey, truncateToWidth, visibleWidth, type EditorTheme, type Focusable, type TUI } from "@earendil-works/pi-tui";
-import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { readdirSync, realpathSync, statSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 
 type SearchDirection = "reverse" | "forward";
@@ -42,14 +45,63 @@ class PromptHistoryStore {
   private byText = new Map<string, HistoryEntry>();
   private keys = new Set<string>();
   private ascending: HistoryEntry[] = [];
-  private loaded = false;
+  private state: "idle" | "loading" | "loaded" = "idle";
+  private completion: Promise<void> | undefined;
   private pending: { text: string; timestamp: number }[] = [];
+  private listeners = new Set<() => void>();
+  private notifyTimer: ReturnType<typeof setTimeout> | undefined;
 
-  /** @param loader Fills the store from disk; run once, on first read. */
-  constructor(private readonly loader: (store: PromptHistoryStore) => void = () => {}) {}
+  /** @param loader Fills the store from disk asynchronously; run once, on first `load()`. */
+  constructor(private readonly loader: (store: PromptHistoryStore) => Promise<void> = async () => {}) {}
+
+  get loaded(): boolean {
+    return this.state === "loaded";
+  }
+
+  get loading(): boolean {
+    return this.state === "loading";
+  }
+
+  /** Starts the load if it has not started; resolves when it has finished. Never rejects. */
+  load(): Promise<void> {
+    this.completion ??= this.runLoad();
+    return this.completion;
+  }
+
+  /** Calls `listener` (throttled) when entries arrive during a load, and once more when it ends. Returns an unsubscribe. */
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  private async runLoad(): Promise<void> {
+    this.state = "loading";
+    try {
+      await this.loader(this);
+    } catch {
+      // A failed scan leaves whatever was read; history stays usable.
+    }
+    // Only now can "already stored?" be answered for prompts pi handed the editor.
+    for (const { text, timestamp } of this.pending) {
+      if (!this.has(text)) this.add(text, timestamp);
+    }
+    this.pending = [];
+    this.state = "loaded";
+    this.notify();
+  }
+
+  private notify(): void {
+    if (this.notifyTimer) clearTimeout(this.notifyTimer);
+    this.notifyTimer = undefined;
+    for (const listener of this.listeners) listener();
+  }
+
+  private scheduleNotify(): void {
+    this.notifyTimer ??= setTimeout(() => this.notify(), 50);
+  }
 
   /**
-   * Records a prompt pi hands the editor. Before the first load this only
+   * Records a prompt pi hands the editor. Until the load has finished this only
    * queues it, because pi also replays old prompts on resume/fork and the
    * "already stored?" answer is unknown until the files have been read.
    */
@@ -59,16 +111,6 @@ class PromptHistoryStore {
     } else {
       this.pending.push({ text, timestamp: Date.now() });
     }
-  }
-
-  private ensureLoaded(): void {
-    if (this.loaded) return;
-    this.loaded = true;
-    this.loader(this);
-    for (const { text, timestamp } of this.pending) {
-      if (!this.has(text)) this.add(text, timestamp);
-    }
-    this.pending = [];
   }
 
   /**
@@ -99,11 +141,11 @@ class PromptHistoryStore {
       this.byText.delete(oldest.text);
       this.keys.delete(dedupeKey(oldest.text));
     }
+    if (this.loading) this.scheduleNotify();
   }
 
   /** Newest → oldest (for display and navigation). */
   entriesDescending(): HistoryEntry[] {
-    this.ensureLoaded();
     return [...this.ascending].reverse();
   }
 }
@@ -189,10 +231,10 @@ function buildStore(sessionDir: string): PromptHistoryStore {
   return new PromptHistoryStore((store) => loadSessionPrompts(sessionDir, store));
 }
 
-function loadSessionPrompts(sessionDir: string, store: PromptHistoryStore): void {
+async function loadSessionPrompts(sessionDir: string, store: PromptHistoryStore): Promise<void> {
   for (const file of collectSessionFiles(sessionDir)) {
     try {
-      const content = readFileSync(file, "utf8");
+      const content = await readFile(file, "utf8");
       for (const line of content.split("\n")) {
         // Cheap pre-filter: the store spans every project, so skip parsing non-user lines.
         if (!line.includes('"role":"user"')) continue;
@@ -218,26 +260,44 @@ class HistorySearchComponent implements Focusable {
   private cursor = 0;
   private selected = 0;
   private killBuffer = "";
-  private readonly baseEntries: HistoryEntry[];
+  private baseEntries: HistoryEntry[];
+  private unsubscribe: () => void;
   private filtered: HistoryEntry[];
 
   constructor(
     private readonly theme: Theme,
     private readonly tui: TUI,
-    store: PromptHistoryStore,
+    private readonly store: PromptHistoryStore,
     private readonly direction: SearchDirection,
     private readonly draft: string,
     private readonly commit: (text: string, accepted: boolean) => void,
     private readonly done: (result: string | undefined) => void,
   ) {
-    this.baseEntries = store.entriesDescending();
+    this.baseEntries = this.store.entriesDescending();
     this.filtered = this.baseEntries;
+    // Entries stream in while the load runs; keep the selected prompt selected.
+    this.unsubscribe = this.store.subscribe(() => {
+      const selectedText = this.filtered[this.selected]?.text;
+      this.baseEntries = this.store.entriesDescending();
+      this.updateFilter();
+      if (selectedText !== undefined) {
+        const at = this.filtered.findIndex((e) => e.text === selectedText);
+        if (at >= 0) this.selected = at;
+      }
+      this.requestRender();
+    });
+    void this.store.load();
+  }
+
+  private close(result: string | undefined): void {
+    this.unsubscribe();
+    this.done(result);
   }
 
   handleInput(data: string): void {
     if (matchesKey(data, "escape") || matchesKey(data, "ctrl+g") || matchesKey(data, "ctrl+c")) {
       this.commit(this.draft, false);
-      this.done(undefined);
+      this.close(undefined);
       return;
     }
 
@@ -245,10 +305,10 @@ class HistorySearchComponent implements Focusable {
       const entry = this.filtered[this.selected];
       if (entry) {
         this.commit(entry.text, true);
-        this.done(entry.text);
+        this.close(entry.text);
       } else {
         this.commit(this.draft, false);
-        this.done(undefined);
+        this.close(undefined);
       }
       return;
     }
@@ -420,7 +480,8 @@ class HistorySearchComponent implements Focusable {
       " " +
       th.fg("accent", ">") +
       " " +
-      this.renderQuery();
+      this.renderQuery() +
+      (this.store.loading ? " " + th.fg("dim", "· loading history…") : "");
     lines.push(row(queryLine));
 
     lines.push(th.fg("border", "├" + "─".repeat(innerW) + "┤"));
@@ -479,6 +540,7 @@ class PromptHistoryEditor extends CustomEditor {
   // `historyDraft` fields, and sharing those names would clobber our state.
   private promptHistoryIndex = -1;
   private promptHistoryDraft = "";
+  private queuedNavigation: ("previous" | "next")[] = [];
 
   constructor(
     tui: TUI,
@@ -568,6 +630,19 @@ class PromptHistoryEditor extends CustomEditor {
   }
 
   private navigatePromptHistory(direction: "previous" | "next"): void {
+    if (!this.store.loaded) {
+      // Navigating needs the complete, stable list (indices shift as entries
+      // arrive), so wait for the load and then replay the queued presses.
+      this.queuedNavigation.push(direction);
+      if (this.queuedNavigation.length === 1) {
+        void this.store.load().then(() => {
+          const queued = this.queuedNavigation;
+          this.queuedNavigation = [];
+          for (const d of queued) this.navigatePromptHistory(d);
+        });
+      }
+      return;
+    }
     const entries = this.store.entriesDescending();
     if (entries.length === 0) return;
 
