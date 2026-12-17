@@ -17,12 +17,6 @@ export interface LoadOptions {
   readFile?: ReadSessionFile;
 }
 
-/**
- * Most session files read at once. Bounds the file buffers held in memory
- * (each can be tens of MB) while still overlapping reads with parsing.
- */
-export const READ_CONCURRENCY = 8;
-
 /** A path that is gone (a deleted session, a dangling symlink) is not a failure. */
 function isMissing(error: unknown): boolean {
   return (error as { code?: unknown } | null)?.code === "ENOENT";
@@ -32,6 +26,13 @@ const defaultReadFile: ReadSessionFile = (file, signal) => fsReadFile(file, { en
 
 export type PromptExtractor = (entry: unknown) => { text: string; timestamp: number } | undefined;
 
+export interface WalkOptions {
+  /** Called once per directory or link that could not be read (not for paths that are gone). */
+  onSkip?: () => void;
+  /** Stops the walk. */
+  signal?: AbortSignal;
+}
+
 /**
  * Every `*.jsonl` file under `dir`, found with async fs calls so a large tree
  * never blocks the event loop. Symlinked directories are followed; the visited
@@ -39,11 +40,12 @@ export type PromptExtractor = (entry: unknown) => { text: string; timestamp: num
  */
 export async function collectSessionFiles(
   dir: string,
-  onSkip: () => void = () => {},
+  { onSkip = () => {}, signal }: WalkOptions = {},
   seen: Set<string> = new Set(),
 ): Promise<string[]> {
   const out: string[] = [];
   let entries;
+  if (signal?.aborted) return out;
   try {
     const real = await realpath(dir);
     if (seen.has(real)) return out;
@@ -54,6 +56,7 @@ export async function collectSessionFiles(
     return out;
   }
   for (const entry of entries) {
+    if (signal?.aborted) return out;
     const full = join(dir, entry.name);
     let isDir = entry.isDirectory();
     let isFile = entry.isFile();
@@ -68,7 +71,8 @@ export async function collectSessionFiles(
       }
     }
     if (isDir) {
-      out.push(...(await collectSessionFiles(full, onSkip, seen)));
+      // A loop, not push(...spread): one directory can hold more files than the argument limit.
+      for (const file of await collectSessionFiles(full, { onSkip, signal }, seen)) out.push(file);
     } else if (isFile && entry.name.endsWith(".jsonl")) {
       out.push(full);
     }
@@ -102,14 +106,13 @@ export async function loadSessionPrompts(
       if (!signal?.aborted && !isMissing(error)) store.noteSkippedFile();
     }
   };
-  const files = await collectSessionFiles(sessionDir, () => store.noteSkippedFile());
-  let next = 0;
-  const worker = async (): Promise<void> => {
-    while (next < files.length && !signal?.aborted) {
-      await loadFile(files[next++]!);
-      // Parsing a file is synchronous; let input and rendering run between files.
-      await yieldToEventLoop();
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(READ_CONCURRENCY, files.length) }, worker));
+  const files = await collectSessionFiles(sessionDir, { onSkip: () => store.noteSkippedFile(), signal });
+  // One file at a time, in walk order: deterministic for equal timestamps, and each
+  // file's synchronous parse is the longest stall, so overlapping reads would only add to it.
+  for (const file of files) {
+    if (signal?.aborted) return;
+    await loadFile(file);
+    // Let input and rendering run between files.
+    await yieldToEventLoop();
+  }
 }

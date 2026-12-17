@@ -14,7 +14,6 @@ export function dedupeKey(text: string): string {
   return text.trim().replace(/\n/g, "");
 }
 
-/** Global, merged prompt history, most-recent-last internally. */
 /** Fills the store; it should stop reading when `signal` aborts. */
 export type PromptLoader = (store: PromptHistoryStore, signal: AbortSignal) => Promise<void>;
 
@@ -23,6 +22,7 @@ export interface StoreOptions {
   onProblem?: (message: string) => void;
 }
 
+/** Global, merged prompt history, most-recent-last internally. */
 export class PromptHistoryStore {
   private byText = new Map<string, HistoryEntry>();
   private keys = new Set<string>();
@@ -33,13 +33,13 @@ export class PromptHistoryStore {
   private listeners = new Set<() => void>();
   private notifyTimer: ReturnType<typeof setTimeout> | undefined;
 
-  /** @param loader Fills the store from disk asynchronously; run once, on first `load()`. */
   private readonly loader: PromptLoader;
   private readonly controller = new AbortController();
   private readonly onProblem: ((message: string) => void) | undefined;
   private disposed = false;
   private skipped = 0;
 
+  /** @param loader Fills the store from disk asynchronously; run once, on first `load()`. */
   constructor(loader: PromptLoader = async () => {}, options: StoreOptions = {}) {
     this.loader = loader;
     this.onProblem = options.onProblem;

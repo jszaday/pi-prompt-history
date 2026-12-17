@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { PromptHistoryStore } from "../extensions/history-store.ts";
-import { READ_CONCURRENCY, collectSessionFiles, loadSessionPrompts } from "../extensions/session-loader.ts";
+import { collectSessionFiles, loadSessionPrompts } from "../extensions/session-loader.ts";
 
 const root = mkdtempSync(join(tmpdir(), "prompt-history-test-"));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -82,35 +82,49 @@ test("the walk follows a symlink loop once", async () => {
   assert.deepEqual(await collectSessionFiles(dir), [join(dir, "a", "s.jsonl")]);
 });
 
-test("the loader yields to the event loop after every file", async () => {
+test("the loader yields to the event loop between files, one file at a time, in walk order", async () => {
   const dir = join(root, "many");
   mkdirSync(dir, { recursive: true });
-  const count = 20;
-  for (let i = 0; i < count; i++) writeFileSync(join(dir, i + ".jsonl"), "");
-  const readFile = async () => line("p", 1); // resolves without real I/O, so only an explicit yield lets the loop turn
-  const store = new PromptHistoryStore((s) => loadSessionPrompts(dir, s, extract, { readFile }));
-  const turns = await loopTurnsDuring(() => store.load());
-  const batches = Math.ceil(count / READ_CONCURRENCY);
-  assert.ok(turns >= batches, `expected at least ${batches} loop turns, saw ${turns}`);
-});
-
-test("file reads run concurrently but never more than READ_CONCURRENCY at once", async () => {
-  const dir = join(root, "concurrent");
-  mkdirSync(dir, { recursive: true });
-  const count = READ_CONCURRENCY * 4;
-  for (let i = 0; i < count; i++) writeFileSync(join(dir, i + ".jsonl"), "");
+  const names = Array.from({ length: 12 }, (_, i) => String(i).padStart(2, "0") + ".jsonl");
+  for (const name of names) writeFileSync(join(dir, name), "");
+  // Count loop turns from the reader itself, so the walk before the first read cannot supply them.
+  let turns = 0;
+  let running = true;
+  const spin = () => {
+    turns++;
+    if (running) setImmediate(spin);
+  };
+  setImmediate(spin);
+  const seenAt: number[] = [];
+  const order: string[] = [];
   let inFlight = 0;
   let peak = 0;
-  const readFile = async () => {
+  const readFile = async (file: string) => {
     inFlight++;
     peak = Math.max(peak, inFlight);
-    await new Promise((r) => setTimeout(r, 2));
+    seenAt.push(turns);
+    order.push(file);
+    await Promise.resolve(); // no real I/O, so only an explicit yield lets the loop turn
     inFlight--;
     return line("p", 1);
   };
   const store = new PromptHistoryStore((s) => loadSessionPrompts(dir, s, extract, { readFile }));
   await store.load();
-  assert.equal(peak, READ_CONCURRENCY);
+  running = false;
+  assert.equal(peak, 1, "files are read one at a time");
+  assert.deepEqual(order, [...order].sort(), "files are read in directory order");
+  for (let i = 1; i < seenAt.length; i++) {
+    assert.ok(seenAt[i]! > seenAt[i - 1]!, `the event loop must turn between file ${i - 1} and ${i}`);
+  }
+});
+
+test("a pre-aborted signal stops the directory walk", async () => {
+  const dir = join(root, "abortwalk");
+  mkdirSync(join(dir, "p"), { recursive: true });
+  writeFileSync(join(dir, "p", "s.jsonl"), line("x", 1));
+  const controller = new AbortController();
+  controller.abort();
+  assert.deepEqual(await collectSessionFiles(dir, { signal: controller.signal }), []);
 });
 
 /** An fs-style error with a code. */
