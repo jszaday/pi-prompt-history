@@ -2,7 +2,7 @@
 
 pi-prompt-history rebuilds its history by reading every pi session file on first use. Measurements show that this raw JSONL read and parse is the cost of loading at every scale, and that per-keystroke matching becomes a second cost only when the whole 8.2 GB target is searched rather than the newest 10,000 prompts the extension keeps today. The recommendation is an experimental ladder in which each step changes one variable and is useful alone: keep the lazy, asynchronous loading of PRs #9 and #10; drop inter-agent messages at ingest by their envelope tag; add a per-file append cache keyed like a git index entry, so a warm start stats every file and reads only appended tails; prefilter lines at the byte level; and fold case once at ingest. Against one baseline, the extension's current synchronous loader, the cache's warm start is 17.6 ms against 471 ms locally and 0.42 s against 19.4 s on a synthetic 8.2 GB corpus (the latter noisy). Whether to keep the 10,000-prompt cap is the pivotal decision for the maintainer: with it, memory and keystroke cost stay modest; without it, keystroke matching misses a 16 ms frame and resident prompts reach an estimated 1.7 GB, which call for sliced or off-thread matching and an on-disk SQLite FTS5 trigram index. Writing a prompt cache to disk is a second decision, because the README promises that nothing is written. Bloom-filter hierarchies [10, 11], WebAssembly or native SIMD kernels and third-party search libraries were evaluated and are not recommended at this scale (section 7). Three parts of the initial direction failed measurement: a per-prompt character bitmap and reuse of the previous result set gave no gain, an in-memory scan alone cannot meet the frame budget for the uncapped corpus, and the byte prefilter gains only 1.12x at 8.2 GB.
 
-Terms. A **prompt** is the text of one `role: "user"` message in a session file. **Ingest** is everything between a file on disk and a prompt in memory. **Chatter** is a user-role message written by another agent; on this machine it comes from **pelegate**, an extension that runs delegated child agents and carries messages between them. A **warm start** reuses saved state; a **cold start** has none. **Synthetic 8.2 GB** is a generated corpus of 19,793 files drawn from the local corpus's measured shape, with random words for text. **P1-P6** are the probe scripts in `bench/probes`: P1 scan cost, P2 per-file cache, P3 query speed, P4 SQLite FTS5, P5 WASM SIMD, P6 Bloom filters. **IQR** is the interquartile range. Memory figures are in MiB (2^20 bytes) as the probes report them, unless given as GB. Timings are from a 10-core Apple M1 Max laptop with a warm page cache; probes ran on Node v26.13.1. No run was pinned to cores (the pinning tool cannot pin on macOS); each took a shared lock and recorded the load average, and figures from runs above 0.8 load per core are marked noisy. Placeholders name a pending measurement, its expected value and basis; later commits fill them.
+Terms. A **prompt** is the text of one `role: "user"` message in a session file. **Ingest** is everything between a file on disk and a prompt in memory. **Chatter** is a user-role message written by another agent; on this machine it comes from **pelegate**, an extension that runs delegated child agents and carries messages between them. A **warm start** reuses saved state; a **cold start** has none. **Synthetic 8.2 GB** is a generated corpus of 19,793 files drawn from the local corpus's measured shape, with random words for text. **P1-P6** are the probe scripts in `bench/probes`: P1 scan cost, P2 per-file cache, P3 query speed, P4 SQLite FTS5, P5 WASM SIMD, P6 Bloom filters. **IQR** is the interquartile range. Memory figures are in MiB (2^20 bytes) as the probes report them, unless given as GB. Unless a cell names another platform, timings are from a 10-core Apple M1 Max laptop (macOS, arm64) with a warm page cache; probes ran on Node v26.13.1. The Node 22.19.0 run of P4 used an idle Linux x86_64 machine with 32 cores (load 0.4-1.0) and kept its database on tmpfs. Every measured 8.2 GB cell uses the synthetic corpus; "local" cells use the 289 MB real corpus, counts and timings only. Cells with n below 3 are marked thin. No run was pinned to cores (the pinning tool cannot pin on macOS); each took a shared lock and recorded the load average, and figures from runs above 0.8 load per core are marked noisy. Placeholders name a pending measurement, its expected value and basis; later commits fill them.
 
 ## 1. Uncertainty ledger
 
@@ -16,12 +16,12 @@ Ranked by design impact.
 | Memory (uncapped) | An in-heap store may be too large | Scheduled | Synthetic ASCII: 437 MiB heap uncapped, 129 MiB capped. Real text costs about 3.5 bytes per character (V8 stores non-ASCII strings as two-byte). `TBD: uncapped heap on non-ASCII text at 8.2 GB, expected about 1.7 GB (3.5 bytes times 473.5 M characters)` |
 | Cold start at 8.2 GB | Paid on first run and after cache loss | Scheduled | Warm page cache: current loader 19.4 s (19.2-30.5, n=3). `TBD: loader with the page cache dropped, expected 21-28 s, adding 2-8 s of NVMe read time` |
 | Shape of a real 8.2 GB corpus | All 8.2 GB figures extrapolate one user's 289 MB | Scheduled | `TBD: counts-only shape of a real 8.2 GB corpus, expected 30-40 k prompts and 0.4-0.6 G characters if the local ratio holds` |
-| FTS5 on Node 22.19 | Step 7 depends on it | Retired by source | 22.19.0 bundles SQLite 3.50.4 with FTS5; 22.16.0 is the first tag with it [1, 2]; still experimental [1]. `TBD: P4 on Node 22.19.0, expected to work with an experimental warning` |
+| FTS5 on Node 22.19 | Step 7 depends on it | Retired by measurement | 22.19.0 bundles SQLite 3.50.4 with FTS5; 22.16.0 is the first tag with it [1, 2]; still experimental [1]. Expected: works with an experimental warning. Measured (P4; Linux x86_64, Node 22.19.0, SQLite 3.50.4; synthetic 289 MB and 8.2 GB corpora): `node:sqlite` loads with no flag and prints the ExperimentalWarning, an FTS5 trigram table builds, and match counts equal a substring scan on 5 of 5 queries at each scale (Table 5) |
 | Chatter-marker reliability | A wrong marker drops typed prompts or leaks chatter | Retired locally | Three independent markers select the same 14 prompts in 8 files; the contract is unversioned and fails open |
 | Four prompts in an `agent-message` tag | Possibly chatter from an unknown tool | Accepted | 4 of 1,314 prompts (0.3%); not pelegate's. Not filtered until the source is known |
 | Whether hierarchical filters prune | Bloom-filter hierarchies were an early candidate | Retired | Per-file trigram Bloom filters prune 0% of files at query length 2 and a median 44% at length 3 (P6, n=100) |
 | Whether SIMD beyond the runtime pays | Needs a build step or binary | Retired | The character-mask scan is 0.2 ms of about 30 ms per keystroke; the byte marker search dominates only the one-time cold scan |
-| Why the loader is 3x the scan at 8.2 GB | Locally they match (471 and 473 ms) | Suspected | One phase-split run (noisy) puts 7.4 s in extraction, against 36 ms locally; the store re-sorts its whole array on every insert, which grows superlinearly with 35,675 inserts. Unverified |
+| Why the loader is 3x the scan at 8.2 GB | Locally they match (471 and 473 ms) | Suspected | Phase split on the synthetic 8.2 GB corpus (macOS, n=3, total 21.4 s, range 18.3-24.2): 6.5 s in extraction and store insertion, against 38 ms locally (n=10); the other phases are read 6.2 s, split and prefilter 8.0 s. The store re-sorts its whole array on every insert, which grows superlinearly with 35,675 inserts. The cause is not isolated |
 | Matcher fidelity | Probes re-implemented pi's `fuzzyFilter` | Accepted | Gates passed; re-time in the extension at step 4 |
 
 ## 2. Scale and sources
@@ -61,8 +61,8 @@ Table 3. Load time of the current loaders (median, range, n).
 | Revision | Local | Synthetic 8.2 GB |
 |---|---|---|
 | `b5a4600`, synchronous (baseline) | 471 ms (467-486, n=10) | 19.4 s (19.2-30.5, n=3) |
-| `848e078` (#9), lazy | 482 ms (473-486, n=10) | `TBD: first-use load, expected 19-20 s since the scan is unchanged (clean runs 19.9 and 33.7 s)` |
-| `f799c67` (#10), asynchronous | total 531 ms (523-566), first result 57 ms, longest stall 9 ms (n=10) | `TBD: total, first result and longest stall, expected about 1.1x the baseline and first result under 0.35 s; all runs were at load 63-89, so 64-91 s, 0.23-0.35 s and 0.17-0.26 s are upper bounds` |
+| `848e078` (#9), lazy | 482 ms (473-486, n=10) | 26.8 s (19.9-33.7, n=2, thin: 2 runs excluded for load); expected 19-20 s, so the lower end only |
+| `f799c67` (#10), asynchronous | total 531 ms (523-566), first result 57 ms, longest stall 9 ms (n=10) | total 23.8 s (23.1-24.5), first result 165 ms (160-170), longest stall 17.0 ms (15.7-18.3); n=2, thin (4 runs excluded for load). Expected about 1.1x the baseline and a first result under 0.35 s: measured 1.2x and 0.17 s |
 
 ### Step 0: keep the loading shell of #9 and #10
 
@@ -103,11 +103,27 @@ Variable: how many prompts are resident and searched (today the newest 10,000). 
 
 ### Step 6: an uncapped query path (only if step 5 removes the cap)
 
-At 35,675 prompts the folded scan still has median 29 ms and p99 315 ms. The slow queries are not those with large result sets but those with rare letters: they match about half the prompts yet must scan deep into each long prompt (median 106 ms, max 399 ms). A query that matches nothing costs at least as much, since every prompt is scanned to its end. So no early exit bounds the worst case; what can be bounded is how long the main thread blocks. Options, for the maintainer: (a) match on the main thread in slices that yield to input, listing newest-first matches as they are found; (b) match on a `worker_threads` worker and stream results, at the cost of a second copy of the prompts; (c) an index proposing candidates for the matcher to verify, sound only for substring-like queries because a subsequence query has no required trigrams. Recommendation: (a), then (b) if slices cannot hold the stall. Expected for (a): `TBD: longest input stall and time to complete results at 35,675 prompts, expected a stall under 16 ms by construction and completion p99 of 300-400 ms, the full-scan cost of rare-letter queries`. Falsifier: a stall above 16 ms, or completion p99 above 1 s.
+At 35,675 prompts the folded scan still has median 29 ms and p99 315 ms; at 131,400 prompts (1.84 G characters, synthetic, P3 at 100x, n=120 keystrokes, load 5.3) it has median 112 ms and p99 915 ms, about 4x for 3.7x the prompts, so cost follows total characters. The slow queries are not those with large result sets but those with rare letters: they match about half the prompts yet must scan deep into each long prompt (median 106 ms, max 399 ms). A query that matches nothing costs at least as much, since every prompt is scanned to its end. So no early exit bounds the worst case; what can be bounded is how long the main thread blocks. Options, for the maintainer: (a) match on the main thread in slices that yield to input, listing newest-first matches as they are found; (b) match on a `worker_threads` worker and stream results, at the cost of a second copy of the prompts; (c) an index proposing candidates for the matcher to verify, sound only for substring-like queries because a subsequence query has no required trigrams. Recommendation: (a), then (b) if slices cannot hold the stall. Expected for (a): `TBD: longest input stall and time to complete results at 35,675 prompts, expected a stall under 16 ms by construction and completion p99 of 300-400 ms, the full-scan cost of rare-letter queries`. Falsifier: a stall above 16 ms, or completion p99 above 1 s.
 
 ### Step 7: an on-disk trigram index for memory (only if step 5 removes the cap)
 
-A **trigram** is three consecutive characters; a trigram index maps each to the prompts containing it, so a substring query reads only prompts holding all its trigrams [6, 7]. The candidate is SQLite's **FTS5** full-text module with its trigram tokenizer, via Node's built-in `node:sqlite`, with a scan for queries under 3 characters [8]. Memory is bounded by SQLite's page cache, not the JS heap. Caveats: an in-memory trigram index had p99 459-502 ms at 35,675 prompts, because common-trigram queries still verify most prompts, and trigrams answer substring, not subsequence, queries. Expected: `TBD: P4 build time, database size, query p99 and memory at 8.2 GB, expected minutes to build, 2-4x the text (zoekt reports about 3x [7]), 5-50 ms per query and flat memory`. P4 did not run because machine load starved the benchmark lock.
+A **trigram** is three consecutive characters; a trigram index maps each to the prompts containing it, so a substring query reads only prompts holding all its trigrams [6, 7]. The candidate is SQLite's **FTS5** full-text module with its trigram tokenizer, via Node's built-in `node:sqlite`, with a scan for queries under 3 characters [8]. Memory is bounded by SQLite's page cache, not the JS heap. Caveats: an in-memory trigram index had p99 459-502 ms at 35,675 prompts, because common-trigram queries still verify most prompts, and trigrams answer substring, not subsequence, queries. Table 5 gives the P4 results on the synthetic 8.2 GB corpus (35,675 prompts, 473.5 M characters), each beside its prior expectation. Queries are the newest 50 matches (top-50) and a full match count; n=20 per query length at 8.2 GB, one build per platform, no flags.
+
+Table 5. P4: SQLite FTS5 trigram at 8.2 GB (median, p99 where given).
+
+| Measure | macOS arm64, Node 26.13.1, SQLite 3.54.1 | Linux x86_64, Node 22.19.0, SQLite 3.50.4, tmpfs | Expected |
+|---|---|---|---|
+| Build: insert, then optimize | 51.5 s + 7.3 s (n=1, load 5.8) | 30.8 s + 2.3 s (n=1, load 1.0) | minutes |
+| Database size | 1.6 GB, 3.4x the text | 1.6 GB (1,595,887,616 bytes), 3.4x | 2-4x |
+| Query of 3 or more characters, top-50 | 0.03-0.15 ms, p99 at most 0.20 | 0.02-0.08 ms, p99 at most 2.5 | 5-50 ms |
+| Query of 3 or more characters, full count | 0.44 ms at 3 characters, 2.0-4.3 ms at 4-8; p99 at most 9.8 | 0.29 ms at 3, 1.2-2.3 ms at 4-8; p99 at most 5.5 | 5-50 ms |
+| Query of 1-2 characters (LIKE, top-50) | 0.16-0.22 ms, p99 at most 0.57 | 0.07-0.09 ms; p99 147 ms at 1 character and 12 ms at 2 (one slow query each in 20) | not predicted |
+| Resident memory | 1,069 MB after build, 1,540 MB after queries; the harness holds the prompts, so SQLite's share is about 480 MB | 1,209 MB after build, 1,127 MB after queries against 1,202 MB before the build; no growth measured | flat |
+| Match counts equal a substring scan | 5 of 5 | 5 of 5 | all |
+
+Limits: one build per platform; the 1-2 character rows stop after 50 hits, so they are not full scans; the only full scan under 3 characters was measured on the 289 MB real corpus (macOS, n=30): median 14.1 ms, about 0.4 s at 8.2 GB by linear extrapolation, not measured. Linux used tmpfs, so its build times exclude disk writes. The synthetic text is ASCII, so the real-text figure is not measured at 8.2 GB; at 289 MB real text the database was 3.5x the text and top-50 queries took 0.03-0.11 ms.
+
+Changed recommendation, conditional on step 5 removing the cap: the measured p99 is under 10 ms against a 5-50 ms expectation and a 315 ms folded scan, so FTS5 becomes the uncapped query path for queries of 3 or more characters if the maintainer accepts substring instead of subsequence matching, not only the memory path. Sliced or off-thread matching (step 6) remains the path if subsequence semantics must be kept. Falsifier: p99 above 16 ms on a real, non-ASCII 8.2 GB corpus, or a database over 4x the text. The database is a second on-disk copy of prompt text, so adopting it also needs the cache decision in step 2; an in-memory database would put the 1.6 GB back in process memory.
 
 ## 4. Ingest filters
 
@@ -121,17 +137,17 @@ A second source adapter reads `~/.claude/history.jsonl` in place, taking the typ
 
 ## 5. Relation to PRs #9 and #10
 
-Land both as they are, #9 then #10, after a live pi session; do not fold or supersede them. They change when loading happens, while steps 1-3 change what the loader does; the asynchronous overlay is needed anyway because an 8.2 GB cold start takes seconds; and #10's 13% longer load removes a 471 ms freeze. #10 says it closes #8, but #8's remainder, the cache, is step 2, so #8 should stay open. One caution: #10's only 8.2 GB runs, all under heavy load, peaked at 0.75-1.16 GB resident (n=3) against 0.60-0.61 GB for the baseline (n=3); the rerun decides whether that is real.
+Land both as they are, #9 then #10, after a live pi session; do not fold or supersede them. They change when loading happens, while steps 1-3 change what the loader does; the asynchronous overlay is needed anyway because an 8.2 GB cold start takes seconds; and #10's 13% longer load removes a 471 ms freeze. #10 says it closes #8, but #8's remainder, the cache, is step 2, so #8 should stay open. One caution, now measured on the synthetic 8.2 GB corpus (macOS): #10 peaks at 838 MB resident (794-881, n=2, thin) against 578 MB (574-581, n=3) for the baseline, about 1.45x, so the extra residency is not a load artifact of the earlier runs.
 
 ## 6. Not-invented-here evaluation
 
 Each candidate is judged against the repository's policy of no runtime dependencies and no build step on Node 22.19 or later; "Yes" in the last column means adopting it needs the maintainer to change that policy or accept an experimental API. Versions, licences and sizes are from the npm registry on 2026-12-17 [9].
 
-Table 5. Dependency and build candidates.
+Table 6. Dependency and build candidates.
 
 | Candidate | Verdict | Size | Maintenance | Portability | Build step | Licence | Benefit | Maintainer |
 |---|---|---|---|---|---|---|---|---|
-| `node:sqlite` FTS5 trigram | Adopt candidate, step 7 | Built in | Node core, experimental | FTS5 from 22.16 | None | MIT, public domain | `TBD: P4 p99 and memory at 8.2 GB, expected 5-50 ms and flat memory` | Yes |
+| `node:sqlite` FTS5 trigram | Adopt candidate, step 7 | Built in | Node core, experimental | FTS5 from 22.16 | None | MIT, public domain | Table 5: p99 under 10 ms at 8.2 GB for 3 or more characters, 1.6 GB database (expected 5-50 ms) | Yes |
 | MiniSearch 7.2.0, FlexSearch 0.8.212, Orama 3.1.18 | Reject | 0.8, 2.3, 2.2 MB | Active | Pure JS | None | MIT, Apache-2.0 | Word search, not subsequence; index in the heap | Yes |
 | uFuzzy 1.0.19 [15] | Reject | 134 KB | Last release 2025-08 | Pure JS | None | MIT | Does not remove folding or scan cost | Yes |
 | fzf-style matcher [14] | Build: pi's `fuzzyFilter` on folded text | Peer dependency | Ours and pi | Any | None | n/a | 19x median from folding | No |
@@ -146,7 +162,7 @@ Table 5. Dependency and build candidates.
 
 Thresholds use a 16 ms frame at 60 Hz, the smallest delay a typist perceives as lag. Workloads are the local and synthetic 8.2 GB corpora on a 10-core Apple M1 Max laptop; speedups are against the baseline loader.
 
-Table 6. Decisions.
+Table 7. Decisions.
 
 | Decision | Reason | Falsifier |
 |---|---|---|
@@ -156,11 +172,20 @@ Table 6. Decisions.
 | Envelope-tag chatter filter | The only in-file marker; fails open | A typed prompt starting with the tag, or missed chatter above 1% |
 | Fold case; no bitmap or result reuse | P3: folding 19x; bitmap and reuse within noise | Folding under 2x, or bitmap or reuse cutting the folded median by 25% or more on a corpus of short prompts |
 | Keep the 10,000-prompt cap for now (maintainer decision) | Bounds memory and keystroke work | Misses reported for older prompts, or capped slowest query above the step 5 threshold |
-| If uncapped: sliced matching first, then a worker | Keeps subsequence semantics and input responsive | `TBD: stall and completion at 35,675 prompts, expected under 16 ms and 300-400 ms; a stall above 16 ms moves to the worker` |
-| If uncapped: FTS5 for memory | Built in, page-cache-bounded memory | `TBD: P4 p99 at 8.2 GB, expected 5-50 ms; above 100 ms or a database over 4x the text drops it` |
+| If uncapped and subsequence semantics are kept: sliced matching first, then a worker | Keeps subsequence semantics and input responsive | `TBD: stall and completion at 35,675 prompts, expected under 16 ms and 300-400 ms; a stall above 16 ms moves to the worker` |
+| If uncapped and substring semantics are accepted: FTS5 for queries of 3 or more characters and for memory (maintainer decision) | Built in; Table 5: p99 under 10 ms against 5-50 ms expected, a database 3.4x the text | p99 above 16 ms on a real 8.2 GB corpus (not yet measured), or a database over 4x the text |
 | No Bloom or hierarchical filters | P6: median 44% pruning at length 3 (real), 55% at 8.2 GB | Median above 75% for length 3-4 hit queries on a real 8.2 GB corpus |
 | No SIMD beyond the runtime | P5: mask scan under 1%; marker search one-time after the cache | Cold ingest recurring, with the marker search above 50% of it |
 | Claude Code via its history log, read in place | Typed only, small, longest retention | The log found rewritten or expired |
+
+### How the measurements bear on the four open decisions
+
+None of these is decided here. Figures are medians with p99 as labelled; macOS and synthetic unless stated.
+
+- **Cap (step 5).** Loading cost is the same either way. Capped, the measured claims are a 129 MiB heap on synthetic text; the capped keystroke cost is still unmeasured (placeholder in section 1). Uncapped, a folded scan costs median 29 ms and p99 315 ms at 35,675 prompts and median 112 ms and p99 915 ms at 131,400, while FTS5 holds p99 under 10 ms at 35,675 for queries of 3 or more characters (Table 5). The numbers show the cap is not needed for load time, and that removing it needs one of the two uncapped paths.
+- **Disk cache (step 2).** The cache cuts a nothing-changed warm start from 471 ms to 17.6 ms locally and from 19.4 s to 0.42 s at 8.2 GB (Table 4, noisy), at 479 MB of prompt text on disk. The FTS5 database would be a further 1.6 GB copy (Table 5), so choosing FTS5 widens the README change. Whether one file could serve as both cache and index is not measured. The offset-only alternative is still a placeholder.
+- **Uncapped path (step 6 or 7).** Sliced matching keeps subsequence semantics but has no stall or completion measurement yet, and its expected completion p99 of 300-400 ms at 35,675 prompts reaches the 1 s falsifier near 131,400 prompts (915 ms measured for the scan alone). FTS5 is fast and memory-bounded but changes matching to substring, answers 1-2 character queries by scan, needs a one-time 33-59 s build and relies on an experimental API that is unflagged on 22.19.0.
+- **Claude Code prompts (section 4.2).** The log is 555,061 B of prompt text against 18.1 MB for pi (about 3%), so ingest, cache and database costs scale by that ratio and are negligible at the measured scales; with pi's 1,243 prompts the combined 5,258 sit under the 10,000 cap. The measurements give no cost reason to include or exclude it; the decision rests on product semantics.
 
 ## 8. How to reproduce
 
@@ -176,6 +201,7 @@ bench/probes/run.sh <label> <outdir> bench/probes/p2-all.sh <label> <clone> <cac
 bench/probes/run.sh <label> <outdir> node --expose-gc bench/probes/p3-query.mjs --scale 8geq --source real --methods A,A0,B,C --queries 3 --label L --lens <lengths.json>
 bench/probes/run.sh <label> <outdir> node bench/probes/p4-sqlite.mjs --cache <cacheDir> --db <db> --label L --scale 8g --queries 20
 node bench/probes/p6-bloom.mjs --cache <cacheDir> --label L --scale 1x --queries 100
+node bench/probes/p2-cache.mjs --phase build --dir <corpus> --cache <cacheDir> --label L --repeats 0   # builds the cache P4 reads
 ```
 
 The P2 mutation step runs only on a copy-on-write clone, never on real session files. Raw results are not bundled; reruns of these commands fill the placeholders.
@@ -190,7 +216,7 @@ The P2 mutation step runs only on a copy-on-write clone, never on real session f
 6. Russ Cox, Regular Expression Matching with a Trigram Index: https://swtch.com/~rsc/regexp/regexp4.html
 7. zoekt design (positional trigrams, index about 3x corpus): https://github.com/sourcegraph/zoekt/blob/main/doc/design.md
 8. SQLite, FTS5 trigram tokenizer: https://www.sqlite.org/fts5.html#the_trigram_tokenizer
-9. npm registry metadata for every package in Table 5, read 2026-12-17: https://www.npmjs.com/
+9. npm registry metadata for every package in Table 6, read 2026-12-17: https://www.npmjs.com/
 10. Bloom filter (space bound and false-positive rate): https://en.wikipedia.org/wiki/Bloom_filter
 11. Graf and Lemire, Binary Fuse Filters: https://arxiv.org/abs/2201.01174
 12. Langdale and Lemire, Parsing Gigabytes of JSON per Second: https://arxiv.org/abs/1902.08318
