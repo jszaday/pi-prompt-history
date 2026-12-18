@@ -7,6 +7,9 @@
  *   every session under the sessions root (merged across projects).
  * - Prompts you typed into Claude Code (its `history.jsonl`, read in place) are
  *   searchable too, marked `[claude]`; they never appear in Up/Down.
+ * - With PI_PROMPT_HISTORY_ARCHIVE on, prompts older than the newest 10,000 are
+ *   searchable from an SQLite archive, listed after the others and marked
+ *   `[archive]`; they never appear in Up/Down either.
  * - Up and Down (pi's configured cursor-up/down keys) move within the prompt
  *   box line-by-line; going past the first/last visual line moves to the
  *   previous/next history prompt. Up past the oldest prompt rolls over to the
@@ -28,12 +31,17 @@ import { CURSOR_MARKER, decodeKittyPrintable, matchesKey, truncateToWidth, visib
 import { basename, dirname } from "node:path";
 import { HistoryNavigator, reselect } from "./history-navigation.ts";
 import { foldedFilter } from "./fold-match.ts";
-import type { PromptHistoryStore, SearchEntry } from "./history-store.ts";
+import { type HistoryEntry, type PromptHistoryStore, type SearchEntry } from "./history-store.ts";
 import { defaultCachePath } from "./history-cache.ts";
+import { ArchiveLister } from "./archive-known.ts";
+import { archiveEnabled, defaultArchivePath, type PromptArchive } from "./history-archive.ts";
 import { buildStore } from "./session-history.ts";
 import { claudeHistoryPath, claudeImportEnabled, loadClaudeHistory } from "./claude-history.ts";
 
 type SearchDirection = "reverse" | "forward";
+
+/** A listed search result: a store entry, or an archive match (search-only, after the store's matches). */
+type ListedEntry = HistoryEntry & { source?: SearchEntry["source"] | "archive" };
 
 /**
  * pi keeps sessions in `<agent dir>/sessions/--<encoded cwd>--/` (the cwd `/`
@@ -48,8 +56,17 @@ function resolveSessionsRoot(sessionDir: string): string {
   return looksPerCwd && basename(parent) === "sessions" ? parent : sessionDir;
 }
 
-class HistorySearchComponent implements Focusable {
+/** The Ctrl+R search overlay (exported for tests). */
+export class HistorySearchComponent implements Focusable {
   focused = false;
+  private readonly theme: Theme;
+  private readonly tui: TUI;
+  private readonly store: PromptHistoryStore;
+  private readonly direction: SearchDirection;
+  private readonly draft: string;
+  private readonly commit: (text: string, accepted: boolean) => void;
+  private readonly done: (result: string | undefined) => void;
+  private readonly archive: () => PromptArchive | undefined;
 
   private query = "";
   private cursor = 0;
@@ -58,33 +75,55 @@ class HistorySearchComponent implements Focusable {
   private userMoved = false;
   private killBuffer = "";
   private baseEntries: SearchEntry[];
+  /** Archive matches listed after the store's, skipping any the store or the imported prompts already list. */
+  private readonly archiveLister = new ArchiveLister({
+    stored: (text) => this.store.has(text),
+    imported: () => this.baseEntries.filter((e) => e.source !== undefined),
+  });
   private unsubscribe: () => void;
-  private filtered: SearchEntry[];
+  private filtered: ListedEntry[];
 
   constructor(
-    private readonly theme: Theme,
-    private readonly tui: TUI,
-    private readonly store: PromptHistoryStore,
-    private readonly direction: SearchDirection,
-    private readonly draft: string,
-    private readonly commit: (text: string, accepted: boolean) => void,
-    private readonly done: (result: string | undefined) => void,
+    theme: Theme,
+    tui: TUI,
+    store: PromptHistoryStore,
+    direction: SearchDirection,
+    draft: string,
+    commit: (text: string, accepted: boolean) => void,
+    done: (result: string | undefined) => void,
+    archive: () => PromptArchive | undefined,
   ) {
+    this.theme = theme;
+    this.tui = tui;
+    this.store = store;
+    this.direction = direction;
+    this.draft = draft;
+    this.commit = commit;
+    this.done = done;
+    this.archive = archive;
     this.baseEntries = this.store.searchEntriesDescending();
+    this.refreshKnown();
     this.filtered = this.baseEntries;
     // Entries stream in while the load runs; keep the selected prompt selected.
     this.unsubscribe = this.store.subscribe(() => {
       const selectedText = this.filtered[this.selected]?.text;
       this.baseEntries = this.store.searchEntriesDescending();
+      this.refreshKnown();
       this.updateFilter();
       this.selected = reselect(this.selected, selectedText, this.filtered, this.userMoved);
+      this.prefetchArchive();
       this.requestRender();
     });
     void this.store.load();
   }
 
+  private refreshKnown(): void {
+    this.archiveLister.refresh(this.store.loaded ? this.store.entriesDescending().at(-1)?.timestamp : undefined, this.archive() !== undefined);
+  }
+
   private close(result: string | undefined): void {
     this.unsubscribe();
+    this.archiveLister.cancel();
     this.done(result);
   }
 
@@ -224,7 +263,36 @@ class HistorySearchComponent implements Focusable {
     this.selected = 0;
     this.userMoved = false;
     this.updateFilter();
+    this.prefetchArchive();
     this.requestRender();
+  }
+
+  /**
+   * Appends archive matches after the capped ones: the first step now, the rest on later ticks
+   * (input runs in between), so a long search never stalls typing. A newer query, a reload of the
+   * store's entries or closing the overlay cancels the running one.
+   */
+  private searchArchive(q: string): void {
+    let synchronous = true;
+    this.archiveLister.start(q, q.trim() ? this.archive() : undefined, {
+      onRows: (hits) => {
+        this.filtered = [...this.filtered, ...hits.map((m): ListedEntry => ({ ...m, source: "archive" }))];
+        if (!synchronous) this.requestRender();
+      },
+      onDone: () => {
+        // A short list may already leave the selection near the end: fetch ahead. On the starting
+        // tick the caller does that once it has settled the selection.
+        if (synchronous) return;
+        this.prefetchArchive();
+        this.requestRender();
+      },
+    });
+    synchronous = false;
+  }
+
+  /** Fetches the next archive page (on a later tick) once the selection is near the end of the list. */
+  private prefetchArchive(): void {
+    this.archiveLister.near(this.filtered.length - 1 - this.selected);
   }
 
   private updateFilter(): void {
@@ -234,6 +302,7 @@ class HistorySearchComponent implements Focusable {
     } else {
       this.filtered = foldedFilter(this.baseEntries, q);
     }
+    this.searchArchive(q);
     this.selected = this.filtered.length === 0 ? 0 : Math.min(this.selected, this.filtered.length - 1);
   }
 
@@ -250,6 +319,7 @@ class HistorySearchComponent implements Focusable {
     }
     this.selected = next;
     this.userMoved = true;
+    this.prefetchArchive();
     this.requestRender();
   }
 
@@ -277,7 +347,12 @@ class HistorySearchComponent implements Focusable {
       th.fg("accent", ">") +
       " " +
       this.renderQuery() +
-      (this.store.loading ? " " + th.fg("dim", "· loading history…") : "");
+      (this.store.loading ? " " + th.fg("dim", "· loading history…") : "") +
+      (this.archiveLister.searching
+        ? " " + th.fg("dim", "· searching archive…")
+        : this.archiveLister.hasMore
+          ? " " + th.fg("dim", "· more in archive")
+          : "");
     lines.push(row(queryLine));
 
     lines.push(th.fg("border", "├" + "─".repeat(innerW) + "┤"));
@@ -294,7 +369,7 @@ class HistorySearchComponent implements Focusable {
         const isSelected = start + i === this.selected;
         const prefix = isSelected ? th.fg("accent", "❯ ") : "  ";
         const maxText = innerW - 3;
-        const mark = entry.source === "claude" ? "[claude] " : "";
+        const mark = entry.source === "claude" ? "[claude] " : entry.source === "archive" ? "[archive] " : "";
         const text = truncateToWidth(mark + entry.text.replace(/\n/g, " "), maxText, "…");
         const body = isSelected ? th.bg("selectedBg", th.fg("text", text)) : th.fg("text", text);
         lines.push(row(" " + prefix + body));
@@ -329,6 +404,7 @@ class HistorySearchComponent implements Focusable {
   dispose(): void {
     // pi may tear the overlay down without a key press; do not leave the store holding this component.
     this.unsubscribe();
+    this.archiveLister.cancel();
   }
 }
 
@@ -338,14 +414,13 @@ class PromptHistoryEditor extends CustomEditor {
   // Unique name: the base Editor already has private `historyIndex`/
   // `historyDraft` fields, and sharing those names would clobber our state.
   private readonly promptHistory: HistoryNavigator;
+  private readonly historyKeybindings: KeybindingsManager;
+  private readonly store: PromptHistoryStore;
 
-  constructor(
-    tui: TUI,
-    theme: EditorTheme,
-    private readonly historyKeybindings: KeybindingsManager,
-    private readonly store: PromptHistoryStore,
-  ) {
+  constructor(tui: TUI, theme: EditorTheme, historyKeybindings: KeybindingsManager, store: PromptHistoryStore) {
     super(tui, theme, historyKeybindings);
+    this.historyKeybindings = historyKeybindings;
+    this.store = store;
     this.promptHistory = new HistoryNavigator(store, {
       getDraftText: () => this.getExpandedText(),
       setText: (text) => this.setText(text),
@@ -432,6 +507,7 @@ function openSearch(
   store: PromptHistoryStore,
   direction: SearchDirection,
   editor: PromptHistoryEditor,
+  archive: () => PromptArchive | undefined,
 ): void {
   const draft = editor.getExpandedText();
   void ctx.ui
@@ -443,7 +519,7 @@ function openSearch(
           if (accepted) editor.endHistoryBrowsing();
           tui.requestRender();
         };
-        return new HistorySearchComponent(theme, tui, store, direction, draft, commit, done);
+        return new HistorySearchComponent(theme, tui, store, direction, draft, commit, done, archive);
       },
       {
         overlay: true,
@@ -460,19 +536,32 @@ function openSearch(
 
 export default function (pi: ExtensionAPI) {
   let current: PromptHistoryStore | undefined;
+  let archive: PromptArchive | undefined;
 
-  // A new session builds its own store; the old one must stop reading files.
-  pi.on("session_shutdown", () => {
+  const endSession = () => {
     current?.dispose();
     current = undefined;
-  });
+    archive?.close();
+    archive = undefined;
+  };
+
+  // A new session builds its own store; the old one must stop reading files.
+  pi.on("session_shutdown", endSession);
 
   pi.on("session_start", (_event, ctx) => {
     if (ctx.mode !== "tui") return;
 
-    current?.dispose();
+    endSession();
     const sessionsRoot = resolveSessionsRoot(ctx.sessionManager.getSessionDir());
-    const store = buildStore(sessionsRoot, (message) => ctx.ui.notify(message, "warning"), defaultCachePath(sessionsRoot));
+    const store: PromptHistoryStore = buildStore(sessionsRoot, (message) => ctx.ui.notify(message, "warning"), defaultCachePath(sessionsRoot), {
+      path: defaultArchivePath(sessionsRoot),
+      enabled: archiveEnabled(process.env),
+      onOpen: (opened) => {
+        // A store from an ended session no longer owns the archive.
+        if (current === store) archive = opened;
+        else opened?.close();
+      },
+    });
     if (claudeImportEnabled(process.env)) {
       const path = claudeHistoryPath(process.env);
       store.setImporter((sink, signal) => loadClaudeHistory(path, sink, signal));
@@ -481,7 +570,7 @@ export default function (pi: ExtensionAPI) {
 
     ctx.ui.setEditorComponent((tui, theme, keybindings) => {
       const editor = new PromptHistoryEditor(tui, theme, keybindings, store);
-      editor.onSearch = (direction) => openSearch(ctx, store, direction, editor);
+      editor.onSearch = (direction) => openSearch(ctx, store, direction, editor, () => (current === store ? archive : undefined));
       return editor;
     });
   });

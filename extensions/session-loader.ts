@@ -16,6 +16,7 @@ import {
   readCache,
   writeCache,
 } from "./history-cache.ts";
+import type { PromptArchive } from "./history-archive.ts";
 import { MAX_HISTORY, type PromptHistoryStore } from "./history-store.ts";
 import { userMessageLines, userMessageSpans } from "./session-prompts.ts";
 
@@ -46,6 +47,14 @@ export interface LoadOptions {
   cache?: CacheOptions;
   /** Observes each read of a session file (tests and measurements). */
   onRead?: (event: ReadEvent) => void;
+  /**
+   * Turns the search archive on: opens it (lazily, once), and after the store is filled starts
+   * bringing it up to date from the same walk. The load does not wait for that fill, so Up/Down
+   * never does; it stops with the load's signal.
+   */
+  archive?: () => Promise<PromptArchive | undefined>;
+  /** Receives the opened archive once its fill has been started, so `settled()` covers that fill. */
+  onArchiveFill?: (archive: PromptArchive) => void;
 }
 
 /** A path that is gone (a deleted session, a dangling symlink) is not a failure. */
@@ -417,14 +426,33 @@ export async function loadSessionPrompts(
       if (!signal?.aborted && !isMissing(error)) store.noteSkippedFile();
     }
   };
-  const files = await collectSessionFiles(sessionDir, { onSkip: () => store.noteSkippedFile(), signal });
-  if (options.cache) return loadWithCache(sessionDir, files, store, extractUserPrompt, options.cache, options);
-  // One file at a time, in walk order: deterministic for equal timestamps, and each
-  // file's synchronous parse is the longest stall, so overlapping reads would only add to it.
-  for (const file of files) {
-    if (signal?.aborted) return;
-    await loadFile(file);
-    // Let input and rendering run between files.
-    await yieldToEventLoop();
+  let walkComplete = true;
+  const files = await collectSessionFiles(sessionDir, {
+    onSkip: () => {
+      walkComplete = false;
+      store.noteSkippedFile();
+    },
+    signal,
+  });
+  // Opened while the store fills; it is only written to after.
+  const archive = options.archive && !signal?.aborted ? options.archive() : undefined;
+  if (options.cache) {
+    await loadWithCache(sessionDir, files, store, extractUserPrompt, options.cache, options);
+  } else {
+    // One file at a time, in walk order: deterministic for equal timestamps, and each
+    // file's synchronous parse is the longest stall, so overlapping reads would only add to it.
+    for (const file of files) {
+      if (signal?.aborted) break;
+      await loadFile(file);
+      // Let input and rendering run between files.
+      await yieldToEventLoop();
+    }
+  }
+  if (archive) {
+    void archive.then((opened) => {
+      if (!opened || signal?.aborted) return;
+      void opened.fill(sessionDir, files, { signal, walkComplete });
+      options.onArchiveFill?.(opened);
+    });
   }
 }
