@@ -350,7 +350,11 @@ class ArchiveSearch {
 
   cancel(): void {
     this.finished = true;
-    this.matches?.return?.();
+    try {
+      this.matches?.return?.();
+    } catch {
+      // The archive closed first and finalized the statement: there is no snapshot left to release.
+    }
     this.matches = undefined;
   }
 
@@ -359,6 +363,8 @@ class ArchiveSearch {
     const started = performance.now();
     let progressed = false;
     const spent = () => progressed && performance.now() - started >= budgetMs;
+    // Closed since the last step: its statements are finalized, so the search ends empty.
+    if (!this.archive.reader()) this.cancel();
     try {
       while (!this.finished && this.matches && !spent()) {
         const next = this.matches.next();

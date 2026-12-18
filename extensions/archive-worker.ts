@@ -32,6 +32,25 @@ let ino = 0;
 /** Resolves the slice observer's wait for the main thread's acknowledgement. */
 let release: (() => void) | undefined;
 const reported = new Set<string>();
+/** A blocked checkpoint is retried after this long, until it completes or the archive closes (a search's open snapshot, or another process's reader, can hold it off for a while). */
+const CHECKPOINT_RETRY_MS = 1000;
+let retry: ReturnType<typeof setTimeout> | undefined;
+
+/** Checkpoints if a delete left the archive dirty; while a reader blocks that, tries again later. */
+function checkpoint(): void {
+  if (retry) clearTimeout(retry);
+  retry = undefined;
+  if (!writer || closing || writer.checkpointIfDirty()) return;
+  retry = setTimeout(() => {
+    retry = undefined;
+    if (running) return; // The running fill checkpoints when it ends.
+    try {
+      checkpoint();
+    } catch (error) {
+      fault(error);
+    }
+  }, CHECKPOINT_RETRY_MS);
+}
 
 port.on("message", (message: ToWorker) => {
   if (message.type === "fill") {
@@ -70,7 +89,7 @@ async function drain(): Promise<void> {
         onSlice: job.observe ? observed(job.id, "slice") : undefined,
         onDelete: job.observe ? observed(job.id, "delete") : undefined,
       });
-      writer.checkpointIfDirty();
+      checkpoint();
     } catch (error) {
       fault(error);
     }
@@ -100,6 +119,8 @@ function fault(error: unknown): void {
 }
 
 function finish(): void {
+  if (retry) clearTimeout(retry);
+  retry = undefined;
   for (const job of queue.splice(0)) post({ type: "done", id: job.id });
   try {
     writer?.close();
@@ -118,7 +139,7 @@ try {
     ino = statSync(path).ino;
     try {
       // A delete an earlier process committed but never checkpointed leaves its text in the -wal.
-      writer.checkpointIfDirty();
+      checkpoint();
     } catch (error) {
       fault(error);
     }

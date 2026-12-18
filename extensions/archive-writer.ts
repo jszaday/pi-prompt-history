@@ -64,16 +64,19 @@ export class ArchiveWriter {
   /**
    * Empties the WAL after a delete, so deleted text is in no file. A delete marks the archive dirty in
    * its own transaction, and the mark is cleared only after a checkpoint that completed, so a crash,
-   * an abort or a reader that blocked the checkpoint leaves it for the next open or fill to finish.
+   * an abort or a reader that blocked the checkpoint leaves it for a later try (the worker retries on a
+   * timer, and every open and fill tries again). Returns false while the mark is still set.
    */
-  checkpointIfDirty(): void {
+  checkpointIfDirty(): boolean {
     try {
-      if (!this.sql("SELECT 1 FROM meta WHERE key = 'dirty'").get()) return;
+      if (!this.sql("SELECT 1 FROM meta WHERE key = 'dirty'").get()) return true;
       const result = this.db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as { busy: number };
-      if (result.busy !== 0 || !this.begin()) return;
+      if (result.busy !== 0 || !this.begin()) return false;
       this.inTransaction(() => this.sql("DELETE FROM meta WHERE key = 'dirty'").run());
+      return true;
     } catch (error) {
       if (!isBusy(error)) throw error;
+      return false;
     }
   }
 
