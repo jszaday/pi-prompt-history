@@ -17,7 +17,7 @@ import { lstat, stat } from "node:fs/promises";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { type FileRecord, type Gap, readGap, sameRecord } from "./archive-gap.ts";
-import { isBusy, isGone } from "./archive-sqlite.ts";
+import { isBusy, isGone, SLOTS_PER_SECOND, secondOf } from "./archive-sqlite.ts";
 import type { PromptExtractor } from "./session-loader.ts";
 import { extractUserPrompt, userMessageSpans } from "./session-prompts.ts";
 
@@ -77,6 +77,25 @@ export class ArchiveWriter {
     } catch (error) {
       if (!isBusy(error)) throw error;
       return false;
+    }
+  }
+
+  /**
+   * The rowid for a prompt at `timestamp`: the slot after the highest one taken in its second. When
+   * that second's last slot is taken, the next second's, and so on (spilling forward). Spilled rows
+   * list after every earlier row of their second and before every row of the later second that
+   * arrives after them, so order holds for prompts archived in time order. The one exception: a
+   * later second's rows archived before the spill list below the spilled rows. A rowid freed by a
+   * delete can be taken again, but never by a search already running: a search reads each row's id,
+   * text and time inside the read snapshot its statement holds until it ends (history-archive.ts).
+   */
+  private rowidFor(timestamp: number): number {
+    for (let second = secondOf(timestamp); ; second++) {
+      const first = second * SLOTS_PER_SECOND;
+      const last = first + SLOTS_PER_SECOND - 1;
+      const top = (this.sql("SELECT max(id) AS m FROM rows WHERE id BETWEEN ? AND ?").get(first, last) as { m: number | null }).m;
+      if (top === null) return first;
+      if (top < last) return top + 1;
     }
   }
 
@@ -232,8 +251,8 @@ export class ArchiveWriter {
             prompt = undefined;
           }
           if (prompt) {
-            // Dense rowids in arrival order: time-encoded ones made the index's rowid deltas large (16-37% bigger on disk).
-            const row = Number(this.sql("INSERT INTO rows(file, ts) VALUES(?, ?)").run(id, prompt.timestamp).lastInsertRowid);
+            const row = this.rowidFor(prompt.timestamp);
+            this.sql("INSERT INTO rows(id, file, ts) VALUES(?, ?, ?)").run(row, id, prompt.timestamp);
             this.sql("INSERT INTO prompts(rowid, text) VALUES(?, ?)").run(row, prompt.text);
             rows++;
             size += span.end - span.start;

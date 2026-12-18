@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { ARCHIVE_SCHEMA_VERSION, archiveFiles, defaultArchivePath, type FillOptions, openArchive, type PromptArchive } from "../extensions/history-archive.ts";
 import { collectSessionFiles } from "../extensions/session-loader.ts";
 
-// Hardening of the archive after review: time-ordered rowids, bounded search, durable
+// Hardening of the archive after review: result order, bounded search, durable
 // checkpoints after deletes, the compare-and-set between processes, sliced deletes and file modes.
 
 const root = mkdtempSync(join(tmpdir(), "prompt-history-archive-hard-"));
@@ -218,7 +218,7 @@ test("a file whose record another process advanced between the diff and the comm
           const st = statSync(b);
           other.exec("BEGIN IMMEDIATE");
           const id = (other.prepare("SELECT id FROM files WHERE path = ?").get(b) as { id: number }).id;
-          const rowid = (EPOCH + 4) * 1024 + 7;
+          const rowid = Math.floor((EPOCH + 4) / 1000) * 64 + 7; // a free slot of its second (SLOTS_PER_SECOND)
           other.prepare("INSERT INTO rows(id, file, ts) VALUES(?, ?, ?)").run(rowid, id, EPOCH + 4);
           other.prepare("INSERT INTO prompts(rowid, text) VALUES(?, ?)").run(rowid, "bravo more");
           other.prepare("UPDATE files SET size = ?, offset = ?, mtime = ?, written_at = ? WHERE id = ?").run(st.size, st.size, st.mtimeMs, Date.now(), id);

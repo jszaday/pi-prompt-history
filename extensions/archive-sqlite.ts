@@ -14,7 +14,20 @@ export type Sqlite = typeof import("node:sqlite");
 export const ARCHIVE_ENV = "PI_PROMPT_HISTORY_ARCHIVE";
 
 /** Bumped when the schema changes; an archive of any other version is dropped and rebuilt. */
-export const ARCHIVE_SCHEMA_VERSION = 4;
+export const ARCHIVE_SCHEMA_VERSION = 5;
+
+/**
+ * Rowids encode time: a prompt's rowid is its whole second since the epoch times this, plus a slot,
+ * so rowid order is time order to the second and FTS5 lists matches newest first straight from its
+ * index, with no sort and no pass over older matches. Slots within a second go in arrival order. 64
+ * is far beyond typing speed and keeps the gaps between rowids, and so the index, small (milliseconds
+ * times 1024 made it 16-37% larger than dense rowids). A second whose slots are all taken spills into
+ * the next second's (archive-writer.ts, rowidFor). Part of the file format: changing it needs a schema bump.
+ */
+export const SLOTS_PER_SECOND = 64;
+
+/** The whole second a prompt's rowid is filed under (negative and non-finite times file under 0). */
+export const secondOf = (timestamp: number) => (Number.isFinite(timestamp) ? Math.floor(Math.max(0, timestamp) / 1000) : 0);
 
 /** SQLite primary result codes the archive reacts to. */
 const SQLITE_BUSY = 5;
@@ -89,8 +102,8 @@ const SCHEMA = [
   "CREATE TABLE files(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, ino INTEGER NOT NULL, size INTEGER NOT NULL, mtime REAL NOT NULL, offset INTEGER NOT NULL, head_len INTEGER NOT NULL, head TEXT NOT NULL, written_at REAL NOT NULL)",
   // Text only; the side table below holds where each row came from and its time, under the same rowid.
   "CREATE VIRTUAL TABLE prompts USING fts5(text, tokenize='trigram')",
-  // AUTOINCREMENT: an id is never reused, so a search paused between steps never reads a later row's text under an id it matched earlier.
-  "CREATE TABLE rows(id INTEGER PRIMARY KEY AUTOINCREMENT, file INTEGER NOT NULL, ts REAL NOT NULL)",
+  // id is the prompt's time-encoded rowid (SLOTS_PER_SECOND), also its rowid in prompts.
+  "CREATE TABLE rows(id INTEGER PRIMARY KEY, file INTEGER NOT NULL, ts REAL NOT NULL)",
   "CREATE INDEX rows_file ON rows(file)",
   // A deleted row's trigrams are removed from the index too, not left in older segments.
   "INSERT INTO prompts(prompts, rank) VALUES('secure-delete', 1)",

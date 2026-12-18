@@ -46,7 +46,7 @@ test("a search continued after the archive closed ends empty instead of throwing
   put(dir, "a", Array.from({ length: 50 }, (_, i) => rec("needle " + i, i)));
   const archive = await filled(dir, db);
   let step = archive.search("needle", 200, () => false, undefined, 0);
-  assert.ok(step.next, "still in its first phase");
+  assert.ok(step.next, "not yet complete");
   await archive.close();
   let rows = 0;
   for (let guard = 0; step.next && guard < 1000; guard++) {
@@ -81,7 +81,7 @@ test("a file replaced while a search is paused never makes it return another pro
   try {
     let step = archive.search("needle", 200, () => false, undefined, 0);
     const got = [...step.hits];
-    // Two more steps: the first phase has read the matches' rowids and not yet their texts.
+    // Two more steps: the search has read some matches and not yet the others.
     for (let i = 0; i < 2 && step.next; i++) {
       step = step.next(0);
       got.push(...step.hits);
