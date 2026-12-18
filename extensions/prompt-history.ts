@@ -258,10 +258,17 @@ class HistorySearchComponent implements Focusable {
         if (!synchronous) this.requestRender();
       },
       onDone: () => {
+        // A short list may already leave the selection near the end: fetch ahead now.
+        this.prefetchArchive();
         if (!synchronous) this.requestRender();
       },
     });
     synchronous = false;
+  }
+
+  /** Fetches the next archive page (on a later tick) once the selection is near the end of the list. */
+  private prefetchArchive(): void {
+    this.archiveLister.near(this.filtered.length - 1 - this.selected);
   }
 
   private updateFilter(): void {
@@ -288,6 +295,7 @@ class HistorySearchComponent implements Focusable {
     }
     this.selected = next;
     this.userMoved = true;
+    this.prefetchArchive();
     this.requestRender();
   }
 
@@ -316,7 +324,11 @@ class HistorySearchComponent implements Focusable {
       " " +
       this.renderQuery() +
       (this.store.loading ? " " + th.fg("dim", "· loading history…") : "") +
-      (this.archiveLister.searching ? " " + th.fg("dim", "· searching archive…") : "");
+      (this.archiveLister.searching
+        ? " " + th.fg("dim", "· searching archive…")
+        : this.archiveLister.hasMore
+          ? " " + th.fg("dim", "· more in archive")
+          : "");
     lines.push(row(queryLine));
 
     lines.push(th.fg("border", "├" + "─".repeat(innerW) + "┤"));

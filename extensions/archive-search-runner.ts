@@ -9,8 +9,8 @@ import type { ArchiveHit, ArchiveSearchStep } from "./history-archive.ts";
 export interface SearchListener {
   /** Rows in order after every earlier call's; called for the first step too, before `start` returns. */
   onRows(hits: ArchiveHit[]): void;
-  /** The search is complete (not called for one that was cancelled). */
-  onDone(): void;
+  /** The search is complete, or paused at its limit (`last.more` then resumes it); not called for one that was cancelled. */
+  onDone(last: ArchiveSearchStep): void;
 }
 
 export class ArchiveSearchRunner {
@@ -42,7 +42,7 @@ export class ArchiveSearchRunner {
       if (generation !== this.generation) return;
       if (!step.next) {
         this.current = undefined;
-        listener.onDone();
+        listener.onDone(step);
         return;
       }
       this.current = step;

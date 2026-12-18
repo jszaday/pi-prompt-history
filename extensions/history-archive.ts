@@ -288,7 +288,20 @@ export class PromptArchive {
   search(query: string, limit: number, isKnown: (text: string) => boolean, notAfter?: number, budgetMs: number = SEARCH_BUDGET_MS): ArchiveSearchStep {
     const q = query.trim();
     if (!this.db || [...q].length < ARCHIVE_MIN_QUERY || limit <= 0) return { hits: [], next: undefined, cancel: () => {} };
-    const run = new ArchiveSearch(this, '"' + q.replaceAll('"', '""') + '"', limit, isKnown, notAfter);
+    const run = new ArchiveSearch(this, '"' + q.replaceAll('"', '""') + '"', limit, isKnown, notAfter, false);
+    return run.step(budgetMs);
+  }
+
+  /**
+   * Like search, but pauses at `limit` instead of ending: the step that fills the limit has no `next`
+   * and, unless the matches ran out, a `more(count)` that raises the limit by `count` and resumes
+   * where it paused (same order, no row twice). A paused search holds its read snapshot until it
+   * completes or is cancelled, so its owner must cancel it.
+   */
+  page(query: string, limit: number, isKnown: (text: string) => boolean, notAfter?: number, budgetMs: number = SEARCH_BUDGET_MS): ArchiveSearchStep {
+    const q = query.trim();
+    if (!this.db || [...q].length < ARCHIVE_MIN_QUERY || limit <= 0) return { hits: [], next: undefined, cancel: () => {} };
+    const run = new ArchiveSearch(this, '"' + q.replaceAll('"', '""') + '"', limit, isKnown, notAfter, true);
     return run.step(budgetMs);
   }
 
@@ -310,6 +323,8 @@ export interface ArchiveSearchStep {
   next: ((budgetMs?: number) => ArchiveSearchStep) | undefined;
   /** Ends the search early, releasing its read snapshot; safe to call at any time. */
   cancel: () => void;
+  /** Only from PromptArchive.page, on the step that reached the limit with matches left: resumes with the limit raised by `count`. */
+  more?: (count: number, budgetMs?: number) => ArchiveSearchStep;
 }
 
 /**
@@ -323,7 +338,9 @@ export interface ArchiveSearchStep {
  */
 class ArchiveSearch {
   private readonly archive: PromptArchive;
-  private readonly limit: number;
+  private limit: number;
+  /** Pauses at the limit (PromptArchive.page) instead of ending there. */
+  private readonly pausable: boolean;
   private readonly isKnown: (text: string) => boolean;
   private matches: Iterator<{ id: number; text: string }> | undefined;
   private readonly timeOf: StatementSync | undefined;
@@ -331,9 +348,10 @@ class ArchiveSearch {
   private found = 0;
   private finished = false;
 
-  constructor(archive: PromptArchive, match: string, limit: number, isKnown: (text: string) => boolean, notAfter: number | undefined) {
+  constructor(archive: PromptArchive, match: string, limit: number, isKnown: (text: string) => boolean, notAfter: number | undefined, pausable: boolean) {
     this.archive = archive;
     this.limit = limit;
+    this.pausable = pausable;
     this.isKnown = isKnown;
     const db = archive.reader();
     try {
@@ -383,12 +401,24 @@ class ArchiveSearch {
         hits.push({ text: row.text, timestamp: time?.ts ?? 0 });
         this.found++;
       }
-      if (!this.matches || this.found >= this.limit) this.cancel();
+      if (!this.matches || (this.found >= this.limit && !this.pausable)) this.cancel();
     } catch (error) {
       this.cancel();
       this.archive.failed(error);
     }
-    return { hits, next: this.finished ? undefined : (budget = SEARCH_BUDGET_MS) => this.step(budget), cancel: () => this.cancel() };
+    const cancel = () => this.cancel();
+    if (!this.finished && this.found >= this.limit) {
+      return {
+        hits,
+        next: undefined,
+        cancel,
+        more: (count, budget = SEARCH_BUDGET_MS) => {
+          this.limit += Math.max(0, count);
+          return this.step(budget);
+        },
+      };
+    }
+    return { hits, next: this.finished ? undefined : (budget = SEARCH_BUDGET_MS) => this.step(budget), cancel };
   }
 }
 

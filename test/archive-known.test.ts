@@ -39,7 +39,7 @@ test("with an archive, its search builds them; a refresh drops them and the next
   const lookups: boolean[] = [];
   const notAfters: (number | undefined)[] = [];
   const archive = {
-    search: (_q: string, _limit: number, isKnown: (text: string) => boolean, notAfter?: number) => {
+    page: (_q: string, _limit: number, isKnown: (text: string) => boolean, notAfter?: number) => {
       lookups.push(isKnown(" alpha one\n"), isKnown("alpha three"));
       notAfters.push(notAfter);
       return { hits: [], next: undefined, cancel: () => {} };
