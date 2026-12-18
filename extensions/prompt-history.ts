@@ -31,10 +31,10 @@ import { CURSOR_MARKER, decodeKittyPrintable, matchesKey, truncateToWidth, visib
 import { basename, dirname } from "node:path";
 import { HistoryNavigator, reselect } from "./history-navigation.ts";
 import { foldedFilter } from "./fold-match.ts";
-import { dedupeKey, type HistoryEntry, type PromptHistoryStore, type SearchEntry } from "./history-store.ts";
+import { type HistoryEntry, type PromptHistoryStore, type SearchEntry } from "./history-store.ts";
 import { defaultCachePath } from "./history-cache.ts";
-import { ArchiveSearchRunner } from "./archive-search-runner.ts";
-import { ARCHIVE_RESULT_LIMIT, archiveEnabled, defaultArchivePath, type PromptArchive } from "./history-archive.ts";
+import { ArchiveLister } from "./archive-known.ts";
+import { archiveEnabled, defaultArchivePath, type PromptArchive } from "./history-archive.ts";
 import { buildStore } from "./session-history.ts";
 import { claudeHistoryPath, claudeImportEnabled, loadClaudeHistory } from "./claude-history.ts";
 
@@ -66,11 +66,8 @@ class HistorySearchComponent implements Focusable {
   private userMoved = false;
   private killBuffer = "";
   private baseEntries: SearchEntry[];
-  /** Dedupe keys of every store entry, so an archive match never repeats one. */
-  private known = new Set<string>();
-  private readonly archiveRunner = new ArchiveSearchRunner();
-  /** Once the store is loaded it holds every prompt newer than its oldest, so archive matches start there. */
-  private oldest: number | undefined;
+  /** Archive matches listed after the store's; it builds the store's dedupe keys only when an archive search needs them. */
+  private readonly archiveLister = new ArchiveLister(() => this.baseEntries);
   private unsubscribe: () => void;
   private filtered: ListedEntry[];
 
@@ -100,13 +97,12 @@ class HistorySearchComponent implements Focusable {
   }
 
   private refreshKnown(): void {
-    this.known = new Set(this.baseEntries.map((e) => dedupeKey(e.text)));
-    this.oldest = this.store.loaded ? this.store.entriesDescending().at(-1)?.timestamp : undefined;
+    this.archiveLister.refresh(this.store.loaded ? this.store.entriesDescending().at(-1)?.timestamp : undefined);
   }
 
   private close(result: string | undefined): void {
     this.unsubscribe();
-    this.archiveRunner.cancel();
+    this.archiveLister.cancel();
     this.done(result);
   }
 
@@ -255,12 +251,8 @@ class HistorySearchComponent implements Focusable {
    * store's entries or closing the overlay cancels the running one.
    */
   private searchArchive(q: string): void {
-    this.archiveRunner.cancel();
-    const archive = q.trim() ? this.archive() : undefined;
-    if (!archive) return;
-    const first = archive.search(q, ARCHIVE_RESULT_LIMIT, (text) => this.known.has(dedupeKey(text)), this.oldest);
     let synchronous = true;
-    this.archiveRunner.start(first, {
+    this.archiveLister.start(q, q.trim() ? this.archive() : undefined, {
       onRows: (hits) => {
         this.filtered = [...this.filtered, ...hits.map((m): ListedEntry => ({ ...m, source: "archive" }))];
         if (!synchronous) this.requestRender();
@@ -324,7 +316,7 @@ class HistorySearchComponent implements Focusable {
       " " +
       this.renderQuery() +
       (this.store.loading ? " " + th.fg("dim", "· loading history…") : "") +
-      (this.archiveRunner.searching ? " " + th.fg("dim", "· searching archive…") : "");
+      (this.archiveLister.searching ? " " + th.fg("dim", "· searching archive…") : "");
     lines.push(row(queryLine));
 
     lines.push(th.fg("border", "├" + "─".repeat(innerW) + "┤"));
@@ -376,7 +368,7 @@ class HistorySearchComponent implements Focusable {
   dispose(): void {
     // pi may tear the overlay down without a key press; do not leave the store holding this component.
     this.unsubscribe();
-    this.archiveRunner.cancel();
+    this.archiveLister.cancel();
   }
 }
 

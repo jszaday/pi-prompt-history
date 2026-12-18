@@ -16,7 +16,8 @@ after(() => rmSync(root, { recursive: true, force: true }));
 
 const entry = (text: string, ms: number) => JSON.stringify({ type: "message", id: "e" + ms, timestamp: new Date(Date.UTC(2026, 0, 1) + ms).toISOString(), message: { role: "user", content: text } });
 
-test("the store loads while the archive is still opening, and the fill starts once it opens", async () => {
+// A loader that waited on the archive would hang here, so the test fails on its own timeout instead.
+test("the store loads while the archive is still opening, and the fill starts once it opens", { timeout: 5000 }, async () => {
   const dir = join(root, "sessions");
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "a.jsonl"), [entry("first", 1), entry("second", 2)].join("\n") + "\n");
