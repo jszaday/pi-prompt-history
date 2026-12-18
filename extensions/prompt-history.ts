@@ -7,6 +7,9 @@
  *   every session under the sessions root (merged across projects).
  * - Prompts you typed into Claude Code (its `history.jsonl`, read in place) are
  *   searchable too, marked `[claude]`; they never appear in Up/Down.
+ * - With PI_PROMPT_HISTORY_ARCHIVE on, prompts older than the newest 10,000 are
+ *   searchable from an SQLite archive, listed after the others and marked
+ *   `[archive]`; they never appear in Up/Down either.
  * - Up and Down (pi's configured cursor-up/down keys) move within the prompt
  *   box line-by-line; going past the first/last visual line moves to the
  *   previous/next history prompt. Up past the oldest prompt rolls over to the
@@ -28,12 +31,16 @@ import { CURSOR_MARKER, decodeKittyPrintable, matchesKey, truncateToWidth, visib
 import { basename, dirname } from "node:path";
 import { HistoryNavigator, reselect } from "./history-navigation.ts";
 import { foldedFilter } from "./fold-match.ts";
-import type { PromptHistoryStore, SearchEntry } from "./history-store.ts";
+import { dedupeKey, type HistoryEntry, type PromptHistoryStore, type SearchEntry } from "./history-store.ts";
 import { defaultCachePath } from "./history-cache.ts";
+import { ARCHIVE_RESULT_LIMIT, archiveEnabled, defaultArchivePath, type PromptArchive } from "./history-archive.ts";
 import { buildStore } from "./session-history.ts";
 import { claudeHistoryPath, claudeImportEnabled, loadClaudeHistory } from "./claude-history.ts";
 
 type SearchDirection = "reverse" | "forward";
+
+/** A listed search result: a store entry, or an archive match (search-only, after the store's matches). */
+type ListedEntry = HistoryEntry & { source?: SearchEntry["source"] | "archive" };
 
 /**
  * pi keeps sessions in `<agent dir>/sessions/--<encoded cwd>--/` (the cwd `/`
@@ -58,8 +65,12 @@ class HistorySearchComponent implements Focusable {
   private userMoved = false;
   private killBuffer = "";
   private baseEntries: SearchEntry[];
+  /** Dedupe keys of every store entry, so an archive match never repeats one. */
+  private known = new Set<string>();
+  /** Once the store is loaded it holds every prompt newer than its oldest, so archive matches start there. */
+  private oldest: number | undefined;
   private unsubscribe: () => void;
-  private filtered: SearchEntry[];
+  private filtered: ListedEntry[];
 
   constructor(
     private readonly theme: Theme,
@@ -69,18 +80,26 @@ class HistorySearchComponent implements Focusable {
     private readonly draft: string,
     private readonly commit: (text: string, accepted: boolean) => void,
     private readonly done: (result: string | undefined) => void,
+    private readonly archive: () => PromptArchive | undefined,
   ) {
     this.baseEntries = this.store.searchEntriesDescending();
+    this.refreshKnown();
     this.filtered = this.baseEntries;
     // Entries stream in while the load runs; keep the selected prompt selected.
     this.unsubscribe = this.store.subscribe(() => {
       const selectedText = this.filtered[this.selected]?.text;
       this.baseEntries = this.store.searchEntriesDescending();
+      this.refreshKnown();
       this.updateFilter();
       this.selected = reselect(this.selected, selectedText, this.filtered, this.userMoved);
       this.requestRender();
     });
     void this.store.load();
+  }
+
+  private refreshKnown(): void {
+    this.known = new Set(this.baseEntries.map((e) => dedupeKey(e.text)));
+    this.oldest = this.store.loaded ? this.store.entriesDescending().at(-1)?.timestamp : undefined;
   }
 
   private close(result: string | undefined): void {
@@ -233,6 +252,11 @@ class HistorySearchComponent implements Focusable {
       this.filtered = this.baseEntries;
     } else {
       this.filtered = foldedFilter(this.baseEntries, q);
+      const archive = this.archive();
+      if (archive) {
+        const matches = archive.search(q, ARCHIVE_RESULT_LIMIT, (text) => this.known.has(dedupeKey(text)), this.oldest);
+        if (matches.length > 0) this.filtered = [...this.filtered, ...matches.map((m): ListedEntry => ({ ...m, source: "archive" }))];
+      }
     }
     this.selected = this.filtered.length === 0 ? 0 : Math.min(this.selected, this.filtered.length - 1);
   }
@@ -294,7 +318,7 @@ class HistorySearchComponent implements Focusable {
         const isSelected = start + i === this.selected;
         const prefix = isSelected ? th.fg("accent", "❯ ") : "  ";
         const maxText = innerW - 3;
-        const mark = entry.source === "claude" ? "[claude] " : "";
+        const mark = entry.source === "claude" ? "[claude] " : entry.source === "archive" ? "[archive] " : "";
         const text = truncateToWidth(mark + entry.text.replace(/\n/g, " "), maxText, "…");
         const body = isSelected ? th.bg("selectedBg", th.fg("text", text)) : th.fg("text", text);
         lines.push(row(" " + prefix + body));
@@ -432,6 +456,7 @@ function openSearch(
   store: PromptHistoryStore,
   direction: SearchDirection,
   editor: PromptHistoryEditor,
+  archive: () => PromptArchive | undefined,
 ): void {
   const draft = editor.getExpandedText();
   void ctx.ui
@@ -443,7 +468,7 @@ function openSearch(
           if (accepted) editor.endHistoryBrowsing();
           tui.requestRender();
         };
-        return new HistorySearchComponent(theme, tui, store, direction, draft, commit, done);
+        return new HistorySearchComponent(theme, tui, store, direction, draft, commit, done, archive);
       },
       {
         overlay: true,
@@ -460,19 +485,32 @@ function openSearch(
 
 export default function (pi: ExtensionAPI) {
   let current: PromptHistoryStore | undefined;
+  let archive: PromptArchive | undefined;
 
-  // A new session builds its own store; the old one must stop reading files.
-  pi.on("session_shutdown", () => {
+  const endSession = () => {
     current?.dispose();
     current = undefined;
-  });
+    archive?.close();
+    archive = undefined;
+  };
+
+  // A new session builds its own store; the old one must stop reading files.
+  pi.on("session_shutdown", endSession);
 
   pi.on("session_start", (_event, ctx) => {
     if (ctx.mode !== "tui") return;
 
-    current?.dispose();
+    endSession();
     const sessionsRoot = resolveSessionsRoot(ctx.sessionManager.getSessionDir());
-    const store = buildStore(sessionsRoot, (message) => ctx.ui.notify(message, "warning"), defaultCachePath(sessionsRoot));
+    const store: PromptHistoryStore = buildStore(sessionsRoot, (message) => ctx.ui.notify(message, "warning"), defaultCachePath(sessionsRoot), {
+      path: defaultArchivePath(sessionsRoot),
+      enabled: archiveEnabled(process.env),
+      onOpen: (opened) => {
+        // A store from an ended session no longer owns the archive.
+        if (current === store) archive = opened;
+        else opened?.close();
+      },
+    });
     if (claudeImportEnabled(process.env)) {
       const path = claudeHistoryPath(process.env);
       store.setImporter((sink, signal) => loadClaudeHistory(path, sink, signal));
@@ -481,7 +519,7 @@ export default function (pi: ExtensionAPI) {
 
     ctx.ui.setEditorComponent((tui, theme, keybindings) => {
       const editor = new PromptHistoryEditor(tui, theme, keybindings, store);
-      editor.onSearch = (direction) => openSearch(ctx, store, direction, editor);
+      editor.onSearch = (direction) => openSearch(ctx, store, direction, editor, () => (current === store ? archive : undefined));
       return editor;
     });
   });
