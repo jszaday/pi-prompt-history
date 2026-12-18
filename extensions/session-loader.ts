@@ -12,6 +12,7 @@ import {
   classifyFile,
   HEAD_BYTES,
   hashHead,
+  newSalt,
   readCache,
   writeCache,
 } from "./history-cache.ts";
@@ -160,9 +161,19 @@ interface Refreshed {
   changed: boolean;
 }
 
+/** A prompt read back from a cached line; `arrival` is the line's place in a full read's order. */
+interface ReadLine {
+  arrival: number;
+  text: string;
+  timestamp: number;
+}
+
 /**
  * Loads the history through the offset-only cache: stat every file, read again only what
  * changed, then read the newest cached prompt lines in place until the history is full.
+ * Every cached line is checked when it is read (a newline before and after it, a prompt that
+ * parses, the cached timestamp), and a file with a line that fails is read in full again, so
+ * a stale cache costs time and never prompts.
  */
 async function loadWithCache(
   sessionDir: string,
@@ -173,22 +184,21 @@ async function loadWithCache(
   { signal, readFile = defaultReadFile, onRead }: LoadOptions,
 ): Promise<void> {
   const prior = await readCache(cache.path, sessionDir);
+  const salt = prior?.salt ?? newSalt();
   const writtenAt = prior?.writtenAt ?? 0;
   const next = new Map<string, CacheEntry>();
   const partials = new Map<string, CachedLine>();
   let dirty = !prior;
 
   /** Reads the bytes after the cached offset (and, for an append, checks the head first); undefined means "read the whole file". */
-  const readTail = async (file: string, entry: CacheEntry, st: { ino: number; mtimeMs: number }, appended: boolean): Promise<Refreshed | undefined> => {
+  const readTail = async (file: string, entry: CacheEntry, st: { mtimeMs: number }, appended: boolean): Promise<Refreshed | undefined> => {
     const fh = await open(file, "r");
     try {
-      const fst = await fh.stat();
-      if (fst.ino !== entry.ino) return undefined;
-      const end = appended ? fst.size : entry.size;
+      const end = appended ? (await fh.stat()).size : entry.size;
       if (appended) {
         const head = Buffer.alloc(entry.headLen);
         onRead?.({ kind: "head", file, from: 0, to: entry.headLen });
-        if ((await readFully(fh, head, 0)) !== entry.headLen || hashHead(head) !== entry.head) return undefined;
+        if ((await readFully(fh, head, 0)) !== entry.headLen || hashHead(head, salt) !== entry.head) return undefined;
       }
       const buf = Buffer.alloc(Math.max(0, end - entry.offset));
       onRead?.({ kind: "tail", file, from: entry.offset, to: end });
@@ -219,7 +229,7 @@ async function loadWithCache(
       mtimeMs: st.mtimeMs,
       offset: scan.complete,
       headLen,
-      head: hashHead(bytes.subarray(0, headLen)),
+      head: hashHead(bytes.subarray(0, headLen), salt),
       lines: scan.lines,
     };
     return { entry, partial: scan.partial, changed: true };
@@ -243,8 +253,7 @@ async function loadWithCache(
       next.set(file, refreshed.entry);
       if (refreshed.partial) partials.set(file, refreshed.partial);
     } catch (error) {
-      // A file that vanished is dropped from the cache; one that could not be read is counted, as without a cache.
-      dirty = true;
+      // A file that vanished is dropped from the cache (the prior-entry sweep below marks it dirty); one that could not be read is counted, as without a cache.
       if (!signal?.aborted && !isMissing(error)) store.noteSkippedFile();
     }
     await yieldToEventLoop();
@@ -252,68 +261,127 @@ async function loadWithCache(
   if (signal?.aborted) return;
   if (prior) for (const file of prior.files.keys()) if (!next.has(file)) dirty = true;
 
-  // Newest first by the cached timestamp, equal times in reverse arrival order.
-  const candidates: { file: string; line: CachedLine }[] = [];
-  for (const [file, entry] of next) {
-    for (const line of entry.lines) candidates.push({ file, line });
-    const partial = partials.get(file);
-    if (partial) candidates.push({ file, line: partial });
-  }
-  const arrival = new Map(candidates.map((c, i) => [c, i]));
-  candidates.sort((a, b) => b.line[2] - a.line[2] || arrival.get(b)! - arrival.get(a)!);
+  /** Files already read in full during the selection passes; a second failure drops the entry instead of looping. */
+  const rescanned = new Set<string>();
+  const repair = async (file: string): Promise<void> => {
+    dirty = true;
+    if (rescanned.has(file)) {
+      // Still inconsistent after a full read: the file is changing under us. The next load reads it again.
+      next.delete(file);
+      return;
+    }
+    rescanned.add(file);
+    try {
+      const refreshed = await readWhole(file, await stat(file));
+      next.set(file, refreshed.entry);
+      if (refreshed.partial) partials.set(file, refreshed.partial);
+      else partials.delete(file);
+    } catch (error) {
+      next.delete(file);
+      if (!signal?.aborted && !isMissing(error)) store.noteSkippedFile();
+    }
+  };
 
-  const chosen: { text: string; timestamp: number }[] = [];
-  const seen = new Set<string>();
   const CHUNK = 256;
-  // A chunk never asks for more lines than the history still needs (each yields at most one new prompt).
-  for (let at = 0; at < candidates.length && seen.size < MAX_HISTORY; ) {
-    if (signal?.aborted) return;
-    const chunk = candidates.slice(at, at + Math.min(CHUNK, MAX_HISTORY - seen.size));
-    at += chunk.length;
-    const texts = new Map<(typeof chunk)[number], { text: string; timestamp: number } | undefined>();
-    const byFile = new Map<string, typeof chunk>();
-    for (const c of chunk) byFile.set(c.file, [...(byFile.get(c.file) ?? []), c]);
-    for (const [file, group] of byFile) {
-      let fh;
-      try {
-        fh = await open(file, "r");
-      } catch (error) {
-        if (!signal?.aborted && !isMissing(error)) store.noteSkippedFile();
+  /**
+   * Reads the newest cached lines, newest time first, until MAX_HISTORY unique prompts are found.
+   * Returns the lines that failed their check (by file) instead of using them.
+   */
+  const select = async (): Promise<{ read: ReadLine[]; unique: Set<string>; bad: Set<string> } | undefined> => {
+    const candidates: { file: string; line: CachedLine; arrival: number }[] = [];
+    for (const [file, entry] of next) {
+      for (const line of entry.lines) candidates.push({ file, line, arrival: candidates.length });
+      const partial = partials.get(file);
+      if (partial) candidates.push({ file, line: partial, arrival: candidates.length });
+    }
+    const order = [...candidates].sort((a, b) => b.line[2] - a.line[2] || b.arrival - a.arrival);
+    const read: ReadLine[] = [];
+    const unique = new Set<string>();
+    const bad = new Set<string>();
+    // A chunk never asks for more lines than the history still needs (each yields at most one new prompt).
+    for (let at = 0; at < order.length && unique.size < MAX_HISTORY && bad.size === 0; ) {
+      if (signal?.aborted) return undefined;
+      const chunk = order.slice(at, at + Math.min(CHUNK, MAX_HISTORY - unique.size));
+      at += chunk.length;
+      const got = new Map<(typeof chunk)[number], { text: string; timestamp: number }>();
+      const byFile = new Map<string, typeof chunk>();
+      for (const c of chunk) byFile.set(c.file, [...(byFile.get(c.file) ?? []), c]);
+      for (const [file, group] of byFile) {
+        let fh;
+        try {
+          fh = await open(file, "r");
+        } catch (error) {
+          if (!signal?.aborted && !isMissing(error)) store.noteSkippedFile();
+          next.delete(file);
+          partials.delete(file);
+          dirty = true;
+          continue;
+        }
+        try {
+          for (const c of group) {
+            const [start, end, timestamp] = c.line;
+            const lead = start > 0 ? 1 : 0;
+            const bodyEnd = lead + (end - start);
+            const buf = Buffer.alloc(bodyEnd + 1);
+            onRead?.({ kind: "line", file, from: start, to: end });
+            const n = await readFully(fh, buf, start - lead);
+            let prompt: { text: string; timestamp: number } | undefined;
+            // A newline must precede the line and follow it (or the file must end there). A short read
+            // leaves the buffer zero-filled, which neither matches a newline nor parses as JSON.
+            if ((lead === 0 || buf[0] === 0x0a) && (n === bodyEnd || buf[bodyEnd] === 0x0a)) {
+              try {
+                prompt = extractUserPrompt(JSON.parse(buf.toString("utf8", lead, bodyEnd)));
+              } catch {
+                prompt = undefined;
+              }
+            }
+            if (prompt && prompt.timestamp === timestamp) got.set(c, prompt);
+            else bad.add(file);
+          }
+        } catch (error) {
+          if (!signal?.aborted && !isMissing(error)) store.noteSkippedFile();
+          bad.add(file);
+        } finally {
+          await fh.close().catch(() => {});
+        }
+      }
+      for (const c of chunk) {
+        const prompt = got.get(c);
+        if (!prompt) continue;
+        read.push({ arrival: c.arrival, text: prompt.text, timestamp: prompt.timestamp });
+        unique.add(prompt.text);
+      }
+      await yieldToEventLoop();
+    }
+    return { read, unique, bad };
+  };
+
+  let picked: NonNullable<Awaited<ReturnType<typeof select>>>;
+  for (;;) {
+    const pass = await select();
+    if (!pass) return;
+    if (pass.bad.size > 0) {
+      for (const file of pass.bad) await repair(file);
+      continue;
+    }
+    if (pass.unique.size < MAX_HISTORY) {
+      // The kept lines did not fill the history: older lines of pruned files may be needed.
+      const pruned = [...next].filter(([, entry]) => entry.pruned).map(([file]) => file);
+      if (pruned.length > 0) {
+        for (const file of pruned) await repair(file);
         continue;
       }
-      try {
-        for (const c of group) {
-          const [start, end] = c.line;
-          const buf = Buffer.alloc(end - start);
-          onRead?.({ kind: "line", file, from: start, to: end });
-          if ((await readFully(fh, buf, start)) !== buf.length) continue;
-          try {
-            texts.set(c, extractUserPrompt(JSON.parse(buf.toString("utf8"))));
-          } catch {
-            // The file changed under the cache; the next load re-reads it.
-          }
-        }
-      } catch (error) {
-        if (!signal?.aborted && !isMissing(error)) store.noteSkippedFile();
-      } finally {
-        await fh.close().catch(() => {});
-      }
     }
-    for (const c of chunk) {
-      const prompt = texts.get(c);
-      if (!prompt || seen.has(prompt.text)) continue;
-      if (seen.size >= MAX_HISTORY) break;
-      seen.add(prompt.text);
-      chosen.push(prompt);
-    }
-    await yieldToEventLoop();
+    picked = pass;
+    break;
   }
-  // Oldest first, so equal timestamps keep the arrival order a full read gives them.
-  for (let i = chosen.length - 1; i >= 0; i--) store.add(chosen[i]!.text, chosen[i]!.timestamp);
+  // Replay what a full read would have added, in its order, so ties and duplicates land as they would.
+  picked.read.sort((a, b) => a.arrival - b.arrival);
+  for (const line of picked.read) store.add(line.text, line.timestamp);
 
   if (!dirty || (next.size === 0 && !prior)) return;
   try {
-    await writeCache(cache.path, sessionDir, next);
+    await writeCache(cache.path, sessionDir, salt, next);
   } catch (error) {
     if (reportedUnwritable.has(cache.path)) return;
     reportedUnwritable.add(cache.path);

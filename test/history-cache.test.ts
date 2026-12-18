@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {
   appendFileSync,
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -16,10 +17,11 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { CACHE_VERSION, classifyFile, readCache, writeCache } from "../extensions/history-cache.ts";
+import { type CacheEntry, CACHE_VERSION, classifyFile, hashHead, LINE_BUDGET, pruneLines, readCache, writeCache } from "../extensions/history-cache.ts";
+import { createHash } from "node:crypto";
 import { MAX_HISTORY, PromptHistoryStore } from "../extensions/history-store.ts";
 import { buildStore } from "../extensions/session-history.ts";
-import { loadSessionPrompts, type ReadEvent } from "../extensions/session-loader.ts";
+import { loadSessionPrompts, type ReadEvent, type ReadSessionFile } from "../extensions/session-loader.ts";
 import { extractUserPrompt, userMessageLines, userMessageSpans } from "../extensions/session-prompts.ts";
 
 const root = mkdtempSync(join(tmpdir(), "prompt-history-cache-"));
@@ -49,14 +51,18 @@ function session(dir: string, name: string, lines: string[], terminated = true):
   return file;
 }
 
-async function run(dir: string, cache: string | undefined) {
+async function run(dir: string, cache: string | undefined, extra: { readFile?: ReadSessionFile; onRead?: (e: ReadEvent) => void } = {}) {
   const events: ReadEvent[] = [];
   const problems: string[] = [];
   const store = new PromptHistoryStore((s, signal) =>
     loadSessionPrompts(dir, s, extractUserPrompt, {
       signal,
       cache: cache === undefined ? undefined : { path: cache, onProblem: (m) => problems.push(m) },
-      onRead: (e) => events.push(e),
+      onRead: (e) => {
+        events.push(e);
+        extra.onRead?.(e);
+      },
+      readFile: extra.readFile,
     }),
   );
   await store.load();
@@ -151,6 +157,7 @@ test("a file rewritten in place with a different head and a larger size is read 
   assert.deepEqual(warm.texts, ["third", "second line", "a much longer replacement head " + "x".repeat(50)]);
   assert.equal(kinds(warm.events, "full").length, 1);
   assert.equal(kinds(warm.events, "head").length, 1, "the head hash was checked before the tail was trusted");
+  assert.equal(kinds(warm.events, "tail").length, 0, "and its mismatch stopped the tail read");
 });
 
 test("a deleted file's prompts and cache entry are gone at the next load", async () => {
@@ -282,10 +289,10 @@ test("a failed write leaves no temporary file, and a successful one leaves only 
   session(dir, "a", [rec("alpha", 1)]);
   const parent = join(cache, "..");
   mkdirSync(cache);
-  await assert.rejects(writeCache(cache, dir, new Map()));
+  await assert.rejects(writeCache(cache, dir, "salt", new Map()));
   assert.deepEqual(readdirSync(parent).filter((n) => n.endsWith(".tmp")), []);
   rmSync(cache, { recursive: true });
-  await writeCache(cache, dir, new Map());
+  await writeCache(cache, dir, "salt", new Map());
   assert.deepEqual(readdirSync(parent).filter((n) => n.includes("prompt-history.cache")), ["prompt-history.cache"]);
 });
 
@@ -345,4 +352,436 @@ test("without a cache option nothing is written, and wiring a cache path through
   await cached.load();
   assert.deepEqual(cached.entriesDescending().map((e) => e.text), ["alpha"]);
   assert.ok(await readCache(cache, dir));
+});
+
+type CacheJson = { version: number; root: string; salt: string; writtenAt: number; files: Record<string, Record<string, unknown>> };
+const loadJson = (cache: string) => JSON.parse(readFileSync(cache, "utf8")) as CacheJson;
+const saveJson = (cache: string, json: unknown) => writeFileSync(cache, JSON.stringify(json));
+
+/** A header line longer than the hashed head, so a rewrite can keep the head and still move every later offset. */
+const header = () => JSON.stringify({ type: "session", pad: "h".repeat(5000) });
+
+test("an in-place rewrite that keeps the inode and the head and grows is read in full, not lost (reviewer scenario)", async () => {
+  const { dir, cache } = fixture();
+  const a = join(dir, "a.jsonl");
+  writeFileSync(a, [header(), rec("alpha", 1), rec("beta", 2)].join("\n") + "\n");
+  age(a);
+  await run(dir, cache);
+  const inode = statSync(a).ino;
+  writeFileSync(a, [header(), rec("alpha-edited-longer", 1), rec("beta", 2), rec("gamma", 3)].join("\n") + "\n");
+  age(a);
+  assert.equal(statSync(a).ino, inode);
+  const reference = await run(dir, undefined);
+  assert.deepEqual(reference.texts, ["gamma", "beta", "alpha-edited-longer"]);
+  for (let i = 0; i < 3; i++) {
+    const warm = await run(dir, cache);
+    assert.deepEqual(warm.texts, reference.texts, `load ${i + 1} shows every prompt`);
+    assert.equal(warm.skipped, 0);
+    if (i === 0) assert.equal(kinds(warm.events, "full").length, 1, "the stale lines forced a full read");
+    else assert.equal(kinds(warm.events, "full").length, 0, "and the entry was repaired, so later loads are warm again");
+  }
+});
+
+test("a truncate-then-regrow past the cached size, same inode and head, is read in full", async () => {
+  const { dir, cache } = fixture();
+  const a = join(dir, "a.jsonl");
+  writeFileSync(a, [header(), rec("one", 1), rec("two", 2)].join("\n") + "\n");
+  age(a);
+  await run(dir, cache);
+  writeFileSync(a, [header(), rec("a replacement for one", 1), rec("two", 2), rec("three", 3), rec("four", 4)].join("\n") + "\n");
+  age(a);
+  const warm = await run(dir, cache);
+  assert.deepEqual(warm.texts, ["four", "three", "two", "a replacement for one"]);
+});
+
+test("a hand-corrupted line entry that passes the shape checks is detected, not silently dropped", async () => {
+  const { dir, cache } = fixture();
+  const a = session(dir, "a", [rec("alpha", 1), rec("beta", 2)]);
+  const b = session(dir, "b", [rec("other", 3)]);
+  await run(dir, cache);
+  const json = loadJson(cache);
+  json.files[a]!.lines = [[5, 40, 1000]];
+  saveJson(cache, json);
+  const warm = await run(dir, cache);
+  assert.deepEqual(warm.texts, ["other", "beta", "alpha"]);
+  assert.deepEqual(kinds(warm.events, "full").map((e) => e.file), [a], "only the corrupted file is read in full");
+  assert.equal(warm.skipped, 0);
+  const again = await run(dir, cache);
+  assert.deepEqual(again.texts, ["other", "beta", "alpha"]);
+  assert.equal(kinds(again.events, "full").length, 0, "the cache was repaired");
+  assert.ok(existsSync(b));
+});
+
+test("a cached line that parses but whose timestamp differs from the cache is not trusted", async () => {
+  const { dir, cache } = fixture();
+  const a = session(dir, "a", [rec("alpha", 1)]);
+  await run(dir, cache);
+  const json = loadJson(cache);
+  (json.files[a]!.lines as number[][])[0]![2] = 999;
+  saveJson(cache, json);
+  const warm = await run(dir, cache);
+  assert.deepEqual(warm.entries, (await run(dir, undefined)).entries);
+  assert.equal(kinds(warm.events, "full").length, 1);
+});
+
+test("a cached line that does not start at a line boundary is not trusted", async () => {
+  const { dir, cache } = fixture();
+  const first = rec("alpha", 1);
+  const a = session(dir, "a", [first, rec("beta", 2)]);
+  await run(dir, cache);
+  const json = loadJson(cache);
+  // Shift the first line's span by one byte: still inside a line, but not a whole one.
+  const lines = json.files[a]!.lines as number[][];
+  lines[0] = [lines[0]![0]! + 1, lines[0]![1]!, lines[0]![2]!];
+  saveJson(cache, json);
+  const warm = await run(dir, cache);
+  assert.deepEqual(warm.texts, ["beta", "alpha"]);
+});
+
+const fuzzCorpus = (seed: number) => {
+  let x = seed;
+  const rnd = (n: number) => ((x = (Math.imul(x, 1103515245) + 12345) >>> 0), x % n);
+  const files: string[][] = [];
+  for (let f = 0; f < 1 + rnd(3); f++) {
+    const lines: string[] = [];
+    for (let l = 0; l < 1 + rnd(5); l++) lines.push(rec("text " + "ABCD"[rnd(4)] + (rnd(2) ? "" : " x"), 1 + rnd(3)));
+    files.push(lines);
+  }
+  return files;
+};
+
+test("equal timestamps and duplicates order as a fresh scan does", async () => {
+  const { dir, cache } = fixture();
+  session(dir, "a", [rec("A", 5), rec("B", 5), rec("A", 5)]);
+  const reference = await run(dir, undefined);
+  assert.deepEqual(reference.texts, ["B", "A"]);
+  await run(dir, cache);
+  assert.deepEqual((await run(dir, cache)).texts, reference.texts);
+});
+
+test("warm and fresh results are identical on 150 seeded corpora full of ties and duplicates", async () => {
+  for (let seed = 1; seed <= 150; seed++) {
+    const { dir, cache } = fixture();
+    fuzzCorpus(seed).forEach((lines, i) => session(dir, "f" + i, lines));
+    const reference = await run(dir, undefined);
+    await run(dir, cache);
+    const warm = await run(dir, cache);
+    assert.deepEqual(warm.entries, reference.entries, `seed ${seed}`);
+  }
+});
+
+test("the saved cache keeps positions for the newest LINE_BUDGET lines only, and a warm start still matches a fresh scan", async () => {
+  const { dir, cache } = fixture();
+  const total = LINE_BUDGET + 600;
+  const lines: string[] = [];
+  for (let i = 0; i < total; i++) lines.push(rec("prompt " + i, i + 1));
+  session(dir, "old", lines.slice(0, 700));
+  session(dir, "new", lines.slice(700));
+  await run(dir, cache);
+  const saved = loadJson(cache);
+  const kept = Object.values(saved.files).reduce((n, e) => n + (e.lines as unknown[]).length, 0);
+  assert.equal(kept, LINE_BUDGET, "the file holds no more lines than the budget derived from the cap");
+  assert.equal(Object.values(saved.files).filter((e) => e.pruned === true).length, 1, "only the file that lost lines is marked");
+  const warm = await run(dir, cache);
+  assert.deepEqual(warm.entries, (await run(dir, undefined)).entries);
+  assert.equal(kinds(warm.events, "full").length, 0, "pruned lines were not needed, so nothing was re-read in full");
+});
+
+test("when the kept lines hold too few unique prompts, pruned files are read in full and nothing is lost", async () => {
+  const { dir, cache } = fixture();
+  const old: string[] = [];
+  for (let i = 0; i < 5000; i++) old.push(rec("old prompt " + i, i + 1));
+  const fresh: string[] = [];
+  for (let i = 0; i < LINE_BUDGET; i++) fresh.push(rec("recent prompt " + (i % 9000), 10_000 + i));
+  const o = session(dir, "old", old);
+  session(dir, "new", fresh);
+  await run(dir, cache);
+  assert.equal(loadJson(cache).files[o]!.pruned, true);
+  const warm = await run(dir, cache);
+  const reference = await run(dir, undefined);
+  assert.equal(reference.entries.length, 10_000);
+  assert.deepEqual(warm.entries, reference.entries, "the 1,000 newest old prompts are present");
+  assert.deepEqual(kinds(warm.events, "full").map((e) => e.file), [o], "only the pruned file was read in full");
+});
+
+test("pruneLines leaves a cache within the budget untouched", () => {
+  const entry: CacheEntry = { ino: 1, size: 10, mtimeMs: 1, offset: 10, headLen: 10, head: "h", lines: [[0, 5, 1]] };
+  const files = new Map([["a", entry]]);
+  assert.equal(pruneLines(files), files);
+});
+
+test("the head hash is salted per cache and the file is owner-only", async () => {
+  const one = fixture();
+  const two = fixture();
+  for (const f of [one, two]) session(f.dir, "a", [rec("short first prompt", 1)]);
+  await run(one.dir, one.cache);
+  await run(two.dir, two.cache);
+  const a = loadJson(one.cache);
+  const b = loadJson(two.cache);
+  assert.notEqual(a.salt, b.salt);
+  const headA = Object.values(a.files)[0]!.head;
+  assert.notEqual(headA, Object.values(b.files)[0]!.head, "same bytes, different salts, different hashes");
+  const bytes = readFileSync(join(one.dir, "a.jsonl"));
+  assert.notEqual(headA, createHash("sha256").update(bytes).digest("base64"), "not the plain hash of the head");
+  assert.equal(headA, hashHead(bytes, a.salt));
+  assert.equal(statSync(one.cache).mode & 0o777, 0o600);
+  // Reusing a cache keeps its salt, so its hashes stay valid.
+  await run(one.dir, one.cache);
+  assert.equal(loadJson(one.cache).salt, a.salt);
+});
+
+test("a nothing-changed warm start does not rewrite the cache; a change does", async () => {
+  const { dir, cache } = fixture();
+  const a = session(dir, "a", [rec("alpha", 1)]);
+  await run(dir, cache);
+  const inode = statSync(cache).ino;
+  await run(dir, cache);
+  assert.equal(statSync(cache).ino, inode, "an unchanged load leaves the file alone");
+  appendFileSync(a, rec("beta", 2) + "\n");
+  await run(dir, cache);
+  assert.notEqual(statSync(cache).ino, inode, "a changed load rewrites it by rename");
+});
+
+test("an empty sessions directory with no cache writes none", async () => {
+  const { dir, cache } = fixture();
+  const first = await run(dir, cache);
+  assert.deepEqual(first.texts, []);
+  assert.equal(existsSync(cache), false);
+});
+
+const entryOf = async (mutate: (e: Record<string, unknown>) => void) => {
+  const { dir, cache } = fixture();
+  const a = session(dir, "a", [rec("alpha", 1), rec("beta", 2)]);
+  const b = session(dir, "b", [rec("other", 3)]);
+  await run(dir, cache);
+  const json = loadJson(cache);
+  // No lines, so only the field under test can make the entry invalid.
+  json.files[a]!.lines = [];
+  mutate(json.files[a]!);
+  saveJson(cache, json);
+  return { dir, cache, a, b, saved: await readCache(cache, dir) };
+};
+
+for (const [name, mutate] of [
+  ["ino as a string", (e) => (e.ino = "1")],
+  ["a negative ino", (e) => (e.ino = -1)],
+  ["a fractional ino", (e) => (e.ino = 1.5)],
+  ["size as a string", (e) => (e.size = "999999999")],
+  ["a negative size", (e) => (e.size = -1)],
+  ["offset as a string", (e) => (e.offset = "9")],
+  ["offset beyond size", (e) => (e.offset = (e.size as number) + 1)],
+  ["headLen as a string", (e) => (e.headLen = "9")],
+  ["headLen beyond size", (e) => (e.headLen = (e.size as number) + 1)],
+  ["mtimeMs as a string", (e) => (e.mtimeMs = "1")],
+  ["mtimeMs null (NaN)", (e) => (e.mtimeMs = null)],
+  ["head as a number", (e) => (e.head = 5)],
+  ["lines as a string", (e) => (e.lines = "none")],
+  ["lines as an object", (e) => (e.lines = {})],
+  ["a line that is not an array", (e) => (e.lines = [5])],
+  ["a line that is null", (e) => (e.lines = [null])],
+  ["a line that is a three-character string", (e) => (e.lines = ["abc"])],
+  ["a line of two numbers", (e) => (e.lines = [[1, 2]])],
+  ["a line of four numbers", (e) => (e.lines = [[1, 2, 3, 4]])],
+  ["a line start as a string", (e) => (e.lines = [["1", 20, 3]])],
+  ["a negative line start", (e) => (e.lines = [[-1, 20, 3]])],
+  ["a fractional line start", (e) => (e.lines = [[1.5, 20, 3]])],
+  ["a line end as a string", (e) => (e.lines = [[1, "20", 3]])],
+  ["a line timestamp as a string", (e) => (e.lines = [[1, 20, "3"]])],
+  ["a line timestamp null (NaN)", (e) => (e.lines = [[1, 20, null]])],
+  ["a line that ends before it starts", (e) => (e.lines = [[20, 10, 3]])],
+  ["a line that ends at the offset", (e) => (e.lines = [[1, e.offset, 3]])],
+  ["pruned as a string", (e) => (e.pruned = "yes")],
+] as [string, (e: Record<string, unknown>) => void][]) {
+  test(`readCache drops an entry with ${name}, and keeps the others`, async () => {
+    const { a, b, saved } = await entryOf(mutate);
+    assert.ok(saved, "the rest of the cache is kept");
+    assert.equal(saved.files.has(a), false);
+    assert.equal(saved.files.has(b), true);
+  });
+}
+
+test("readCache drops an entry that is null", async () => {
+  const { dir, cache } = fixture();
+  const a = session(dir, "a", [rec("alpha", 1)]);
+  const b = session(dir, "b", [rec("beta", 2)]);
+  await run(dir, cache);
+  const json = loadJson(cache);
+  (json.files as Record<string, unknown>)[a] = null;
+  saveJson(cache, json);
+  const saved = await readCache(cache, dir);
+  assert.deepEqual([...saved!.files.keys()], [b]);
+});
+
+test("readCache accepts a valid entry (control for the table above)", async () => {
+  const { a, saved } = await entryOf(() => {});
+  assert.equal(saved!.files.has(a), true);
+});
+
+for (const [name, mutate] of [
+  ["salt missing", (j) => delete j.salt],
+  ["salt empty", (j) => (j.salt = "")],
+  ["salt a number", (j) => (j.salt = 5)],
+  ["writtenAt a string", (j) => (j.writtenAt = "now")],
+  ["writtenAt null (NaN)", (j) => (j.writtenAt = null)],
+  ["files missing", (j) => delete j.files],
+  ["files null", (j) => (j.files = null)],
+  ["files an array", (j) => (j.files = [])],
+  ["files a string", (j) => (j.files = "x")],
+] as [string, (j: Record<string, unknown>) => void][]) {
+  test(`readCache ignores a cache with ${name}`, async () => {
+    const { dir, cache } = fixture();
+    session(dir, "a", [rec("alpha", 1)]);
+    await run(dir, cache);
+    const json = loadJson(cache) as unknown as Record<string, unknown>;
+    mutate(json);
+    saveJson(cache, json);
+    assert.equal(await readCache(cache, dir), undefined);
+  });
+}
+
+test("after an append the entry is updated in full: the next load reads nothing and each line is cached once", async () => {
+  const { dir, cache } = fixture();
+  const a = session(dir, "a", [rec("alpha", 1)]);
+  await run(dir, cache);
+  appendFileSync(a, rec("beta", 2) + "\n");
+  age(a, OLD + 10); // a different (still old) mtime, so the entry must take the new one
+  const warm = await run(dir, cache);
+  assert.deepEqual(warm.texts, ["beta", "alpha"]);
+  const saved = loadJson(cache).files[a]!;
+  const st = statSync(a);
+  assert.equal(saved.size, st.size);
+  assert.equal(saved.offset, st.size);
+  assert.equal(saved.mtimeMs, st.mtimeMs);
+  assert.equal((saved.lines as unknown[]).length, 2);
+  const again = await run(dir, cache);
+  assert.deepEqual(again.texts, ["beta", "alpha"]);
+  for (const kind of ["full", "head", "tail"] as const) assert.equal(kinds(again.events, kind).length, 0, kind);
+});
+
+test("an unreadable file is counted as skipped and the others still load", { skip: process.getuid?.() === 0 }, async () => {
+  const { dir, cache } = fixture();
+  const a = session(dir, "a", [rec("alpha", 1)]);
+  session(dir, "b", [rec("beta", 2)]);
+  chmodSync(a, 0);
+  try {
+    const result = await run(dir, cache);
+    assert.equal(result.skipped, 1);
+    assert.deepEqual(result.texts, ["beta"]);
+  } finally {
+    chmodSync(a, 0o644);
+  }
+});
+
+test("a file that stays inconsistent after a full read is dropped for this load, and the load ends", { timeout: 15_000 }, async () => {
+  const { dir, cache } = fixture();
+  const a = session(dir, "a", [rec("alpha", 1)]);
+  session(dir, "b", [rec("beta", 2)]);
+  // A reader that disagrees with the disk: its offsets never match the real file.
+  const liar: ReadSessionFile = async (file) =>
+    file === a ? Buffer.from(rec("a view of the file that is much longer than the real one", 1) + "\n") : readFileSync(file);
+  const result = await run(dir, cache, { readFile: liar });
+  assert.deepEqual(result.texts, ["beta"]);
+  assert.equal(result.skipped, 0);
+  assert.equal(Object.keys(loadJson(cache).files).includes(a), false, "the inconsistent entry is not saved");
+});
+
+test("cached spans that are whole JSON but not whole lines are not trusted (boundary checks)", async () => {
+  const { dir, cache } = fixture();
+  const a = join(dir, "a.jsonl");
+  const b = join(dir, "b.jsonl");
+  const build = () => {
+    writeFileSync(a, "   " + rec("alpha", 1) + "\n");
+    writeFileSync(b, rec("beta", 2) + "   \n");
+    age(a);
+    age(b);
+  };
+  build();
+  await run(dir, cache);
+  const json = loadJson(cache);
+  (json.files[a]!.lines as number[][])[0]![0]! += 1; // starts one byte into the indentation
+  saveJson(cache, json);
+  const lead = await run(dir, cache);
+  assert.deepEqual(kinds(lead.events, "full").map((e) => e.file), [a], "a span not preceded by a newline is rejected");
+  const json2 = loadJson(cache);
+  (json2.files[b]!.lines as number[][])[0]![1]! -= 1; // ends one byte before the newline
+  saveJson(cache, json2);
+  const trail = await run(dir, cache);
+  assert.deepEqual(kinds(trail.events, "full").map((e) => e.file), [b], "a span not followed by a newline is rejected");
+  assert.deepEqual(trail.texts, ["beta", "alpha"]);
+});
+
+test("a failed line check stops the pass at the end of its chunk, then the file is read in full once", async () => {
+  const { dir, cache } = fixture();
+  const lines: string[] = [];
+  for (let i = 1; i <= 600; i++) lines.push(rec("prompt " + i, i));
+  const a = session(dir, "a", lines);
+  await run(dir, cache);
+  const json = loadJson(cache);
+  const cached = json.files[a]!.lines as number[][];
+  cached[cached.length - 1]![2] = 99_999_999_999_999; // the newest line now disagrees with its prompt, and sorts first
+  saveJson(cache, json);
+  const warm = await run(dir, cache);
+  assert.equal(warm.texts.length, 600);
+  assert.equal(kinds(warm.events, "line").length, 256 + 600, "one chunk before the stop, then a clean pass");
+});
+
+test("a tie at the cap boundary keeps the same prompts a fresh scan keeps", async () => {
+  const { dir, cache } = fixture();
+  const lines = [rec("tie 0", 1), rec("tie 1", 1), rec("tie 2", 1)];
+  for (let i = 0; i < MAX_HISTORY - 2; i++) lines.push(rec("later " + i, 2 + i));
+  session(dir, "a", lines);
+  const reference = await run(dir, undefined);
+  assert.equal(reference.entries.length, MAX_HISTORY);
+  assert.equal(reference.texts.includes("tie 0"), false, "a fresh scan drops the earliest of the tied oldest prompts");
+  await run(dir, cache);
+  const warm = await run(dir, cache);
+  assert.deepEqual(warm.entries, reference.entries);
+});
+
+test("a file that disappears between the stat sweep and the line reads is dropped from the saved cache", async () => {
+  const { dir, cache } = fixture();
+  session(dir, "a", [rec("alpha", 5)]);
+  const b = session(dir, "b", [rec("beta", 1)]);
+  await run(dir, cache);
+  let removed = false;
+  const warm = await run(dir, cache, {
+    onRead: (e) => {
+      if (e.kind === "line" && !removed) {
+        removed = true;
+        unlinkSync(b);
+      }
+    },
+  });
+  assert.deepEqual(warm.texts, ["alpha"]);
+  assert.equal(warm.skipped, 0, "a vanished file is not a skipped file");
+  assert.equal(Object.keys(loadJson(cache).files).includes(b), false);
+});
+
+test("pruneLines keeps the later arrival among equal timestamps", () => {
+  const mk = (n: number): CacheEntry => ({
+    ino: 1,
+    size: 100,
+    mtimeMs: 1,
+    offset: 100,
+    headLen: 10,
+    head: "h",
+    lines: Array.from({ length: n }, (_, i): [number, number, number] => [i * 2, i * 2 + 1, 7]),
+  });
+  const files = new Map([["a", mk(LINE_BUDGET)], ["b", mk(10)]]);
+  const pruned = pruneLines(files);
+  assert.equal(pruned.get("a")!.lines.length, LINE_BUDGET - 10, "the earliest arrivals of file a are dropped, file b's all kept");
+  assert.equal(pruned.get("b")!.lines.length, 10);
+  assert.equal(pruned.get("a")!.pruned, true);
+  assert.equal(pruned.get("b")!.pruned, undefined);
+});
+
+test("the hashed head is capped at 4 KiB however large the file", async () => {
+  const { dir, cache } = fixture();
+  const a = join(dir, "a.jsonl");
+  writeFileSync(a, [header(), rec("alpha", 1)].join("\n") + "\n");
+  age(a);
+  await run(dir, cache);
+  const saved = loadJson(cache).files[a]!;
+  assert.ok((saved.size as number) > 4096);
+  assert.equal(saved.headLen, 4096);
 });

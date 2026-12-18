@@ -14,9 +14,10 @@
 import { createHash, randomBytes } from "node:crypto";
 import { readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { MAX_HISTORY } from "./history-store.ts";
 
 /** Bumped when the on-disk shape changes; a cache of any other version is ignored and rebuilt. */
-export const CACHE_VERSION = 1;
+export const CACHE_VERSION = 2;
 export const CACHE_FILE_NAME = "prompt-history.cache";
 /** Bytes of a file's head that are hashed to tell a rewritten file from an appended one (git-index style). */
 export const HEAD_BYTES = 4096;
@@ -26,6 +27,15 @@ export const HEAD_BYTES = 4096;
  * Two seconds covers the coarsest common granularity (FAT); git uses the same rule.
  */
 export const RACY_WINDOW_MS = 2000;
+
+/**
+ * Most prompt lines the saved cache keeps, newest first across all files. A warm start needs the
+ * newest MAX_HISTORY unique prompts; twice that leaves room for duplicates (about 4% of prompts on a
+ * real corpus). Older lines are dropped from the file, and the load rescans those files if the kept
+ * lines turn out not to hold enough unique prompts. File entries themselves (about 250 bytes each) stay,
+ * because a file without one would be read in full on every start.
+ */
+export const LINE_BUDGET = 2 * MAX_HISTORY;
 
 /** One prompt line: byte offset of its first byte, byte offset just past its last (the newline is not included), prompt timestamp. */
 export type CachedLine = [start: number, end: number, timestamp: number];
@@ -41,9 +51,13 @@ export interface CacheEntry {
   headLen: number;
   head: string;
   lines: CachedLine[];
+  /** Some older lines of this file were dropped to stay within LINE_BUDGET; set only in a saved cache. */
+  pruned?: boolean;
 }
 
 export interface CacheData {
+  /** Random per cache; mixed into the head hash so the hash cannot be matched against a table of known first prompts. */
+  salt: string;
   writtenAt: number;
   files: Map<string, CacheEntry>;
 }
@@ -58,8 +72,12 @@ export function defaultCachePath(sessionsRoot: string): string {
   return join(dirname(sessionsRoot), CACHE_FILE_NAME);
 }
 
-export function hashHead(bytes: Uint8Array): string {
-  return createHash("sha256").update(bytes).digest("base64");
+export function newSalt(): string {
+  return randomBytes(16).toString("base64");
+}
+
+export function hashHead(bytes: Uint8Array, salt: string): string {
+  return createHash("sha256").update(salt).update(bytes).digest("base64");
 }
 
 const isCount = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
@@ -67,14 +85,16 @@ const isCount = (n: unknown): n is number => typeof n === "number" && Number.isS
 function parseEntry(value: unknown): CacheEntry | undefined {
   const e = value as Partial<CacheEntry> | null;
   if (!e || typeof e !== "object") return undefined;
-  const { ino, size, mtimeMs, offset, headLen, head, lines } = e;
+  const { ino, size, mtimeMs, offset, headLen, head, lines, pruned } = e;
+  if (pruned !== undefined && typeof pruned !== "boolean") return undefined;
   if (!isCount(ino) || !isCount(size) || !isCount(offset) || !isCount(headLen)) return undefined;
-  if (typeof mtimeMs !== "number" || !Number.isFinite(mtimeMs) || typeof head !== "string" || !Array.isArray(lines)) return undefined;
+  // Number.isFinite is false for anything that is not a finite number, so no separate typeof is needed.
+  if (!Number.isFinite(mtimeMs) || typeof head !== "string" || !Array.isArray(lines)) return undefined;
   if (offset > size || headLen > size) return undefined;
   for (const line of lines) {
     if (!Array.isArray(line) || line.length !== 3) return undefined;
     const [start, end, timestamp] = line as unknown[];
-    if (!isCount(start) || !isCount(end) || typeof timestamp !== "number" || !Number.isFinite(timestamp)) return undefined;
+    if (!isCount(start) || !isCount(end) || !Number.isFinite(timestamp)) return undefined;
     // A complete line ends before its newline, which lies before the offset.
     if (start >= end || end >= offset) return undefined;
   }
@@ -94,16 +114,17 @@ export async function readCache(path: string, root: string): Promise<CacheData |
   } catch {
     return undefined;
   }
-  const c = parsed as { version?: unknown; root?: unknown; writtenAt?: unknown; files?: unknown } | null;
+  const c = parsed as { version?: unknown; root?: unknown; salt?: unknown; writtenAt?: unknown; files?: unknown } | null;
   if (!c || typeof c !== "object" || c.version !== CACHE_VERSION || c.root !== root) return undefined;
-  if (typeof c.writtenAt !== "number" || !Number.isFinite(c.writtenAt)) return undefined;
+  if (typeof c.salt !== "string" || c.salt === "") return undefined;
+  if (!Number.isFinite(c.writtenAt)) return undefined; // false for a non-number too
   if (!c.files || typeof c.files !== "object" || Array.isArray(c.files)) return undefined;
   const files = new Map<string, CacheEntry>();
   for (const [file, value] of Object.entries(c.files)) {
     const entry = parseEntry(value);
     if (entry) files.set(file, entry);
   }
-  return { writtenAt: c.writtenAt, files };
+  return { salt: c.salt, writtenAt: c.writtenAt as number, files };
 }
 
 /**
@@ -111,16 +132,37 @@ export async function readCache(path: string, root: string): Promise<CacheData |
  * reader (another pi session) sees the old file or the new one, never a half-written
  * one. Throws on failure, after removing the temporary file; the caller decides what to say.
  */
-export async function writeCache(path: string, root: string, files: Map<string, CacheEntry>, now: number = Date.now()): Promise<void> {
-  const body = JSON.stringify({ version: CACHE_VERSION, root, writtenAt: now, files: Object.fromEntries(files) });
+export async function writeCache(path: string, root: string, salt: string, files: Map<string, CacheEntry>, now: number = Date.now()): Promise<void> {
+  const body = JSON.stringify({ version: CACHE_VERSION, root, salt, writtenAt: now, files: Object.fromEntries(pruneLines(files)) });
   const temp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   try {
-    await writeFile(temp, body, { flag: "wx" });
+    // Owner-only: the file lists session paths and prompt positions.
+    await writeFile(temp, body, { flag: "wx", mode: 0o600 });
     await rename(temp, path);
   } catch (error) {
     await rm(temp, { force: true }).catch(() => {});
     throw error;
   }
+}
+
+/**
+ * The entries as they are saved: only the newest LINE_BUDGET lines across all files keep their
+ * positions (equal times: later arrival first), and an entry that lost lines is marked `pruned`.
+ * Ordering is by the cached timestamp, which is the one the loader reads newest-first by.
+ */
+export function pruneLines(files: Map<string, CacheEntry>): Map<string, CacheEntry> {
+  const all: { line: CachedLine; arrival: number }[] = [];
+  let arrival = 0;
+  for (const entry of files.values()) for (const line of entry.lines) all.push({ line, arrival: arrival++ });
+  if (all.length <= LINE_BUDGET) return files;
+  all.sort((a, b) => b.line[2] - a.line[2] || b.arrival - a.arrival);
+  const keep = new Set(all.slice(0, LINE_BUDGET).map((x) => x.line));
+  const out = new Map<string, CacheEntry>();
+  for (const [file, entry] of files) {
+    const lines = entry.lines.filter((l) => keep.has(l));
+    out.set(file, lines.length === entry.lines.length ? entry : { ...entry, lines, pruned: true });
+  }
+  return out;
 }
 
 /** What a matching stat lets the loader skip: nothing, the already-scanned prefix, or nothing at all. */
