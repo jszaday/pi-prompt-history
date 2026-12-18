@@ -1,4 +1,4 @@
-// P2: per-file cache of extracted prompts. Phases: build | load | warm | mem. See results.md for the run commands.
+// P2: per-file cache of extracted prompts. Phases: build | load | warm | mem. See docs/design-search-index.md, section 8, for the run commands.
 // Cache entry key: (path, size, mtimeMs, ino, tailOffset, crc32 of first 4 KiB). Never prints paths or text.
 import { readFileSync, writeFileSync, statSync, openSync, readSync, closeSync, existsSync } from "node:fs";
 import { crc32 } from "node:zlib";

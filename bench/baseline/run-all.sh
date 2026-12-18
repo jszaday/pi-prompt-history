@@ -1,6 +1,6 @@
 #!/bin/bash
 # Full measurement matrix. usage: run-all.sh <local|8g>
-# Needs: extract-core.ts output in $SC/rev (see results.md "Rerun"), corpora under $S/synth-8g.
+# Needs: loader revisions extracted by extract-core.ts into $SC/rev (docs/design-search-index.md, section 8), corpora under $S/synth-8g.
 set -u
 # Scratch root for corpora, locks and results: $BENCH_WORK, default bench/.work in the repository (git-ignored).
 HERE=$(cd "$(dirname "$0")" && pwd)

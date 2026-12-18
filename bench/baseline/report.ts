@@ -1,4 +1,4 @@
-// Aggregates results/*.jsonl into the tables of results.md (numbers only).
+// Aggregates results/*.jsonl into the tables of docs/design-search-index.md (numbers only).
 // usage: node report.ts <resultsDir> > tables.md
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";

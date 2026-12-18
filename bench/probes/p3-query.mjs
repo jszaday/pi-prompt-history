@@ -1,4 +1,4 @@
-// P3: per-keystroke query speed. See results.md for run commands.
+// P3: per-keystroke query speed. See docs/design-search-index.md, section 8, for run commands.
 // --scale 1x|8geq|100x  --source synth|real  --methods A,A0,B,C  --queries N  --label L  --lens FILE(json array of prompt lengths)
 import { readFileSync } from "node:fs";
 import { collectFiles, extractBytes, fuzzyFilterTimed, fuzzyScore, args, emit, summarize } from "./lib.mjs";
