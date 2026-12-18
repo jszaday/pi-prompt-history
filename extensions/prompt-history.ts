@@ -33,6 +33,7 @@ import { HistoryNavigator, reselect } from "./history-navigation.ts";
 import { foldedFilter } from "./fold-match.ts";
 import { dedupeKey, type HistoryEntry, type PromptHistoryStore, type SearchEntry } from "./history-store.ts";
 import { defaultCachePath } from "./history-cache.ts";
+import { ArchiveSearchRunner } from "./archive-search-runner.ts";
 import { ARCHIVE_RESULT_LIMIT, archiveEnabled, defaultArchivePath, type PromptArchive } from "./history-archive.ts";
 import { buildStore } from "./session-history.ts";
 import { claudeHistoryPath, claudeImportEnabled, loadClaudeHistory } from "./claude-history.ts";
@@ -67,6 +68,7 @@ class HistorySearchComponent implements Focusable {
   private baseEntries: SearchEntry[];
   /** Dedupe keys of every store entry, so an archive match never repeats one. */
   private known = new Set<string>();
+  private readonly archiveRunner = new ArchiveSearchRunner();
   /** Once the store is loaded it holds every prompt newer than its oldest, so archive matches start there. */
   private oldest: number | undefined;
   private unsubscribe: () => void;
@@ -104,6 +106,7 @@ class HistorySearchComponent implements Focusable {
 
   private close(result: string | undefined): void {
     this.unsubscribe();
+    this.archiveRunner.cancel();
     this.done(result);
   }
 
@@ -246,18 +249,37 @@ class HistorySearchComponent implements Focusable {
     this.requestRender();
   }
 
+  /**
+   * Appends archive matches after the capped ones: the first step now, the rest on later ticks
+   * (input runs in between), so a long search never stalls typing. A newer query, a reload of the
+   * store's entries or closing the overlay cancels the running one.
+   */
+  private searchArchive(q: string): void {
+    this.archiveRunner.cancel();
+    const archive = q.trim() ? this.archive() : undefined;
+    if (!archive) return;
+    const first = archive.search(q, ARCHIVE_RESULT_LIMIT, (text) => this.known.has(dedupeKey(text)), this.oldest);
+    let synchronous = true;
+    this.archiveRunner.start(first, {
+      onRows: (hits) => {
+        this.filtered = [...this.filtered, ...hits.map((m): ListedEntry => ({ ...m, source: "archive" }))];
+        if (!synchronous) this.requestRender();
+      },
+      onDone: () => {
+        if (!synchronous) this.requestRender();
+      },
+    });
+    synchronous = false;
+  }
+
   private updateFilter(): void {
     const q = this.query;
     if (!q.trim()) {
       this.filtered = this.baseEntries;
     } else {
       this.filtered = foldedFilter(this.baseEntries, q);
-      const archive = this.archive();
-      if (archive) {
-        const matches = archive.search(q, ARCHIVE_RESULT_LIMIT, (text) => this.known.has(dedupeKey(text)), this.oldest);
-        if (matches.length > 0) this.filtered = [...this.filtered, ...matches.map((m): ListedEntry => ({ ...m, source: "archive" }))];
-      }
     }
+    this.searchArchive(q);
     this.selected = this.filtered.length === 0 ? 0 : Math.min(this.selected, this.filtered.length - 1);
   }
 
@@ -301,7 +323,8 @@ class HistorySearchComponent implements Focusable {
       th.fg("accent", ">") +
       " " +
       this.renderQuery() +
-      (this.store.loading ? " " + th.fg("dim", "· loading history…") : "");
+      (this.store.loading ? " " + th.fg("dim", "· loading history…") : "") +
+      (this.archiveRunner.searching ? " " + th.fg("dim", "· searching archive…") : "");
     lines.push(row(queryLine));
 
     lines.push(th.fg("border", "├" + "─".repeat(innerW) + "┤"));
@@ -353,6 +376,7 @@ class HistorySearchComponent implements Focusable {
   dispose(): void {
     // pi may tear the overlay down without a key press; do not leave the store holding this component.
     this.unsubscribe();
+    this.archiveRunner.cancel();
   }
 }
 

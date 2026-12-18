@@ -56,7 +56,7 @@ async function fill(archive: PromptArchive, dir: string, options: { signal?: Abo
   await archive.fill(dir, await collectSessionFiles(dir), options);
 }
 
-const all = (archive: PromptArchive, query: string) => archive.search(query, Number.MAX_SAFE_INTEGER, () => false, undefined, Infinity).map((h) => h.text);
+const all = (archive: PromptArchive, query: string) => archive.search(query, Number.MAX_SAFE_INTEGER, () => false, undefined, Infinity).hits.map((h) => h.text);
 
 /** What a full substring scan finds: distinct texts containing the query, case-insensitively. */
 const scan = (texts: string[], query: string) => [...new Set(texts.filter((t) => t.toLowerCase().includes(query.toLowerCase())))].sort();
@@ -160,13 +160,13 @@ test("across the capped/archive boundary no prompt is listed twice and none is m
     const known = new Set(store.searchEntriesDescending().map((e) => dedupeKey(e.text)));
     const capped = store.searchEntriesDescending().filter((e) => e.text.includes("boundary")).map((e) => e.text);
     const oldest = store.entriesDescending().at(-1)!.timestamp;
-    const hits = archive.search("boundary", Number.MAX_SAFE_INTEGER, (t) => known.has(dedupeKey(t)), oldest, Infinity).map((h) => h.text);
+    const hits = archive.search("boundary", Number.MAX_SAFE_INTEGER, (t) => known.has(dedupeKey(t)), oldest, Infinity).hits.map((h) => h.text);
     assert.equal(capped.length, MAX_HISTORY);
     const listed = [...capped, ...hits];
     assert.equal(new Set(listed).size, listed.length, "no text listed twice");
     assert.deepEqual([...listed].sort(), [...texts].sort(), "the union is everything");
     assert.equal(hits.length, total - MAX_HISTORY);
-    const limited = archive.search("boundary", 7, (t) => known.has(dedupeKey(t)), oldest, Infinity);
+    const limited = archive.search("boundary", 7, (t) => known.has(dedupeKey(t)), oldest, Infinity).hits;
     assert.equal(limited.length, 7, "the limit bounds the result");
   } finally {
     archive.close();

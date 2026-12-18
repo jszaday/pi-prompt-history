@@ -18,7 +18,6 @@ import { Worker } from "node:worker_threads";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type { ToMain, ToWorker } from "./archive-protocol.ts";
 import { ARCHIVE_ENV, archiveFiles, causeOf, fileList, importSqliteQuietly, isBusy, isCorrupt, recoverCorrupt, type Sqlite, unavailableNotice } from "./archive-sqlite.ts";
-import { rowidBase, SLOTS_PER_MS } from "./archive-writer.ts";
 import { dedupeKey } from "./history-store.ts";
 
 export { ARCHIVE_ENV, ARCHIVE_SCHEMA_VERSION, archiveFiles } from "./archive-sqlite.ts";
@@ -27,9 +26,7 @@ export const ARCHIVE_FILE_NAME = "prompt-history.archive.sqlite";
 export const ARCHIVE_MIN_QUERY = 3;
 /** Most archive results listed after the capped ones per keystroke; more than a screen, few enough to stay fast. */
 export const ARCHIVE_RESULT_LIMIT = 200;
-/** Most matching rows one search reads, so a prompt repeated thousands of times cannot make one keystroke loop long. */
-const SEARCH_MAX_ROWS = 2000;
-/** One search call returns what it has after this long, so a keystroke never waits much past a frame. */
+/** One search step returns what it has after this long (checked between rows), so a keystroke never waits much past a frame; the overlay continues on later ticks. */
 export const SEARCH_BUDGET_MS = 8;
 
 export interface ArchiveHit {
@@ -280,39 +277,163 @@ export class PromptArchive {
   }
 
   /**
-   * Prompts containing `query` (case-insensitive, at least ARCHIVE_MIN_QUERY characters), newest
-   * first, each text once (by the store's dedupe key), skipping those `isKnown` says are listed
-   * already. Bounded by SEARCH_MAX_ROWS rows read and by `budgetMs`, after which it returns what it
-   * has. Empty when the archive is closed or busy: that keystroke shows capped results only.
-   * `notAfter` skips rows newer than that time: a fully loaded store holds every prompt newer than
-   * its oldest entry, so the walk starts there instead of reading through rows it would skip.
+   * Starts a search for prompts containing `query` (case-insensitive, at least ARCHIVE_MIN_QUERY
+   * characters): newest first by timestamp, equal timestamps latest-archived first, each text once
+   * (by the store's dedupe key), skipping those `isKnown` says are listed already, at most `limit`.
+   * `notAfter` skips rows newer than that time: a fully loaded store holds every prompt newer than its
+   * oldest entry. The first step runs now with `budgetMs`; while the result has `next`, call it (on a
+   * later tick) for the following rows, which come after these in order. With Infinity the first
+   * step is the whole search. Empty and done when the archive is closed or busy.
    */
-  search(query: string, limit: number, isKnown: (text: string) => boolean, notAfter?: number, budgetMs: number = SEARCH_BUDGET_MS): ArchiveHit[] {
+  search(query: string, limit: number, isKnown: (text: string) => boolean, notAfter?: number, budgetMs: number = SEARCH_BUDGET_MS): ArchiveSearchStep {
     const q = query.trim();
-    if (!this.db || [...q].length < ARCHIVE_MIN_QUERY || limit <= 0) return [];
-    const match = '"' + q.replaceAll('"', '""') + '"';
-    const start = notAfter === undefined ? Number.MAX_SAFE_INTEGER : rowidBase(notAfter) + SLOTS_PER_MS - 1;
-    const found: { id: number; text: string }[] = [];
-    const seen = new Set<string>();
-    const started = performance.now();
+    if (!this.db || [...q].length < ARCHIVE_MIN_QUERY || limit <= 0) return { hits: [], next: undefined, cancel: () => {} };
+    const run = new ArchiveSearch(this, '"' + q.replaceAll('"', '""') + '"', limit, isKnown, notAfter);
+    return run.step(budgetMs);
+  }
+
+  /** For ArchiveSearch: the read connection, or undefined once closed. */
+  reader(): DatabaseSync | undefined {
+    return this.db;
+  }
+
+  /** For ArchiveSearch: an error from the read connection (busy is the caller's to ignore). */
+  failed(error: unknown): void {
+    if (!isBusy(error)) this.fault(error);
+  }
+}
+
+export interface ArchiveSearchStep {
+  /** This step's rows, in order after every earlier step's. */
+  hits: ArchiveHit[];
+  /** The next step, with its own time budget; undefined when the search is complete. */
+  next: ((budgetMs?: number) => ArchiveSearchStep) | undefined;
+  /** Ends the search early, releasing its read snapshot; safe to call at any time. */
+  cancel: () => void;
+}
+
+/**
+ * One resumable search. Rowids are dense (arrival order), so time order needs a sort: the first
+ * phase streams every match's rowid and time from FTS5 into a heap, the second pops the heap
+ * newest first and reads each text. Both phases stop when the step's budget runs out, between
+ * rows, and always make progress (at least one row per step). The heap holds at most one entry per
+ * matching row with a time no later than `notAfter` (16 bytes each). The first FTS5 step (the
+ * index lookup before the first match) is not divisible and is not bounded by the budget.
+ */
+class ArchiveSearch {
+  private readonly archive: PromptArchive;
+  private readonly limit: number;
+  private readonly isKnown: (text: string) => boolean;
+  private matches: Iterator<{ id: number; ts: number }> | undefined;
+  private readonly statement: StatementSync | undefined;
+  private readonly textOf: StatementSync | undefined;
+  private readonly heap = new NewestFirst();
+  private readonly seen = new Set<string>();
+  private found = 0;
+  private finished = false;
+
+  constructor(archive: PromptArchive, match: string, limit: number, isKnown: (text: string) => boolean, notAfter: number | undefined) {
+    this.archive = archive;
+    this.limit = limit;
+    this.isKnown = isKnown;
+    const db = archive.reader();
     try {
-      // The rowid encodes time (archive-writer.ts), so FTS5 streams matches newest first from its index: no join, no sort.
-      const rows = this.sql("SELECT rowid AS id, text FROM prompts WHERE prompts MATCH ? AND rowid <= ? ORDER BY rowid DESC").iterate(match, start) as Iterable<{ id: number; text: string }>;
-      let read = 0;
-      for (const row of rows) {
-        if (++read > SEARCH_MAX_ROWS || performance.now() - started >= budgetMs) break;
-        const key = dedupeKey(row.text);
-        if (seen.has(key)) continue;
-        seen.add(key);
-        if (isKnown(row.text)) continue;
-        found.push(row);
-        if (found.length >= limit) break;
-      }
-      // The exact time is read only for the rows returned.
-      return found.map((row) => ({ text: row.text, timestamp: (this.sql("SELECT ts FROM rows WHERE id = ?").get(row.id) as { ts: number } | undefined)?.ts ?? 0 }));
+      // Its own statement, since a step's iterator stays open across ticks.
+      this.statement = db?.prepare("SELECT p.rowid AS id, r.ts AS ts FROM prompts p JOIN rows r ON r.id = p.rowid WHERE prompts MATCH ? AND r.ts <= ?");
+      this.textOf = db?.prepare("SELECT p.text AS text, r.ts AS ts FROM prompts p JOIN rows r ON r.id = p.rowid WHERE p.rowid = ?");
+      this.matches = this.statement?.iterate(match, notAfter ?? Number.MAX_VALUE)[Symbol.iterator]() as Iterator<{ id: number; ts: number }> | undefined;
     } catch (error) {
-      if (!isBusy(error)) this.fault(error);
-      return [];
+      archive.failed(error);
+      this.finished = true;
     }
+  }
+
+  cancel(): void {
+    this.finished = true;
+    this.matches?.return?.();
+    this.matches = undefined;
+  }
+
+  step(budgetMs: number): ArchiveSearchStep {
+    const hits: ArchiveHit[] = [];
+    const started = performance.now();
+    let progressed = false;
+    const spent = () => progressed && performance.now() - started >= budgetMs;
+    try {
+      while (!this.finished && this.matches && !spent()) {
+        const next = this.matches.next();
+        progressed = true;
+        if (next.done) this.matches = undefined;
+        else this.heap.push(next.value.ts, next.value.id);
+      }
+      const db = this.archive.reader();
+      while (!this.finished && !this.matches && db && this.textOf && this.found < this.limit && this.heap.size > 0 && !spent()) {
+        const id = this.heap.popId();
+        progressed = true;
+        // Gone since the match was read (pruned by the worker): skipped.
+        const row = this.textOf.get(id) as { text: string; ts: number } | undefined;
+        if (!row) continue;
+        const key = dedupeKey(row.text);
+        if (this.seen.has(key)) continue;
+        this.seen.add(key);
+        if (this.isKnown(row.text)) continue;
+        hits.push({ text: row.text, timestamp: row.ts });
+        this.found++;
+      }
+      if (!db || this.found >= this.limit || (!this.matches && this.heap.size === 0)) this.cancel();
+    } catch (error) {
+      this.cancel();
+      this.archive.failed(error);
+    }
+    return { hits, next: this.finished ? undefined : (budget = SEARCH_BUDGET_MS) => this.step(budget), cancel: () => this.cancel() };
+  }
+}
+
+/** A binary max-heap of (time, rowid): newest time first, then the later-archived row. */
+class NewestFirst {
+  private readonly ts: number[] = [];
+  private readonly ids: number[] = [];
+
+  get size(): number {
+    return this.ts.length;
+  }
+
+  private above(i: number, j: number): boolean {
+    return this.ts[i]! > this.ts[j]! || (this.ts[i] === this.ts[j] && this.ids[i]! > this.ids[j]!);
+  }
+
+  private swap(i: number, j: number): void {
+    [this.ts[i], this.ts[j]] = [this.ts[j]!, this.ts[i]!];
+    [this.ids[i], this.ids[j]] = [this.ids[j]!, this.ids[i]!];
+  }
+
+  push(ts: number, id: number): void {
+    this.ts.push(ts);
+    this.ids.push(id);
+    for (let i = this.ts.length - 1; i > 0; ) {
+      const parent = (i - 1) >> 1;
+      if (!this.above(i, parent)) break;
+      this.swap(i, parent);
+      i = parent;
+    }
+  }
+
+  popId(): number {
+    const top = this.ids[0]!;
+    const last = this.ts.length - 1;
+    this.swap(0, last);
+    this.ts.pop();
+    this.ids.pop();
+    for (let i = 0; ; ) {
+      const l = 2 * i + 1;
+      const r = l + 1;
+      let best = i;
+      if (l < this.ts.length && this.above(l, best)) best = l;
+      if (r < this.ts.length && this.above(r, best)) best = r;
+      if (best === i) break;
+      this.swap(i, best);
+      i = best;
+    }
+    return top;
   }
 }

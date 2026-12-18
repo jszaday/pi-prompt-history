@@ -40,32 +40,31 @@ async function opened(path: string): Promise<PromptArchive> {
 }
 
 const fill = async (archive: PromptArchive, dir: string, options: FillOptions = {}) => archive.fill(dir, await collectSessionFiles(dir), options);
-const hits = (archive: PromptArchive, query: string) => archive.search(query, Number.MAX_SAFE_INTEGER, () => false, undefined, Infinity);
+const hits = (archive: PromptArchive, query: string) => archive.search(query, Number.MAX_SAFE_INTEGER, () => false, undefined, Infinity).hits;
 const onDisk = (db: string, needle: string) => archiveFiles(db).filter((f) => existsSync(f) && readFileSync(f).includes(needle));
 const trigrams = (text: string) => Array.from({ length: text.length - 2 }, (_, i) => text.slice(i, i + 3));
 
-test("rowids encode time, so equal timestamps across files stay newest first", async () => {
+test("results are newest first by time, equal times latest-archived first, across a replaced file and an out-of-order fill", async () => {
   const { dir, db } = fixture();
-  session(dir, "a", [rec("tie alpha", 5000), rec("tie older", 1000), rec("tie gamma", 5000)]);
-  session(dir, "b", [rec("tie beta", 5000), rec("tie newest", 9000)]);
+  // Filled in walk order a, b, c, with c holding the oldest prompts and a the newest: rowid order is not time order.
+  const a = session(dir, "a", [rec("order newest", 9000), rec("order tie a", 5000)]);
+  session(dir, "b", [rec("order tie b", 5000), rec("order middle", 7000)]);
+  session(dir, "c", [rec("order oldest", 1000), rec("order early", 2000)]);
   const archive = await opened(db);
   try {
-    await fill(archive, dir);
-    const found = hits(archive, "tie");
-    assert.equal(found.length, 5);
-    assert.deepEqual(found.map((h) => h.timestamp), [EPOCH + 9000, EPOCH + 5000, EPOCH + 5000, EPOCH + 5000, EPOCH + 1000]);
-    assert.equal(found[0]!.text, "tie newest");
-    assert.equal(found[4]!.text, "tie older");
+    await archive.fill(dir, [a, join(dir, "b.jsonl"), join(dir, "c.jsonl")]);
+    assert.deepEqual(hits(archive, "order").map((h) => h.text), ["order newest", "order middle", "order tie b", "order tie a", "order early", "order oldest"]);
+    // Replaced: a's rows get new (higher) rowids though their times are old, so its tie now comes first.
+    const temp = a + ".tmp";
+    writeFileSync(temp, [rec("order newest", 9000), rec("order tie a", 5000), rec("order ancient", 500)].join("\n") + "\n");
+    renameSync(temp, a);
+    age(a);
+    await archive.fill(dir, [a, join(dir, "b.jsonl"), join(dir, "c.jsonl")]);
+    const found = hits(archive, "order");
+    assert.deepEqual(found.map((h) => h.text), ["order newest", "order middle", "order tie a", "order tie b", "order early", "order oldest", "order ancient"]);
+    assert.deepEqual(found.map((h) => h.timestamp), [9000, 7000, 5000, 5000, 2000, 1000, 500].map((ms) => EPOCH + ms));
   } finally {
     await archive.close();
-  }
-  const raw = new DatabaseSync(db);
-  try {
-    const rows = raw.prepare("SELECT r.id AS id, r.ts AS ts FROM rows r").all() as { id: number; ts: number }[];
-    for (const row of rows) assert.equal(Math.floor(row.id / 1024), row.ts, "rowid = ms * 1024 + slot");
-    assert.equal(new Set(rows.filter((r) => r.ts === EPOCH + 5000).map((r) => r.id % 1024)).size, 3, "one slot each");
-  } finally {
-    raw.close();
   }
 });
 
@@ -81,7 +80,7 @@ test("one search call is bounded in time even when every match is already known"
       return true;
     };
     const started = performance.now();
-    assert.deepEqual(archive.search("known match", 200, slowKnown), []);
+    assert.deepEqual(archive.search("known match", 200, slowKnown).hits, []);
     // 2000 rows (the page cap) at 0.2 ms each would take 400 ms; the time bound stops it far sooner.
     assert.ok(performance.now() - started < 150, "took " + (performance.now() - started) + " ms");
   } finally {

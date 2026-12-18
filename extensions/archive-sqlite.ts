@@ -14,7 +14,7 @@ export type Sqlite = typeof import("node:sqlite");
 export const ARCHIVE_ENV = "PI_PROMPT_HISTORY_ARCHIVE";
 
 /** Bumped when the schema changes; an archive of any other version is dropped and rebuilt. */
-export const ARCHIVE_SCHEMA_VERSION = 2;
+export const ARCHIVE_SCHEMA_VERSION = 3;
 
 /** SQLite primary result codes the archive reacts to. */
 const SQLITE_BUSY = 5;
@@ -88,8 +88,6 @@ const SCHEMA = [
   "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)",
   "CREATE TABLE files(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, ino INTEGER NOT NULL, size INTEGER NOT NULL, mtime REAL NOT NULL, offset INTEGER NOT NULL, head_len INTEGER NOT NULL, head TEXT NOT NULL, written_at REAL NOT NULL)",
   // Text only; the side table below holds where each row came from and its time, under the same rowid.
-  // The rowid encodes the time (history-archive.ts, rowidFor), so FTS5 returns matches newest first
-  // straight from its index, with no sort.
   "CREATE VIRTUAL TABLE prompts USING fts5(text, tokenize='trigram')",
   "CREATE TABLE rows(id INTEGER PRIMARY KEY, file INTEGER NOT NULL, ts REAL NOT NULL)",
   "CREATE INDEX rows_file ON rows(file)",

@@ -40,7 +40,7 @@ test("the archive fills and searches from the packed package installed under nod
     "const a = await m.openArchive(" + JSON.stringify(join(root, "archive.sqlite")) + ", { onProblem: (x) => console.error(x) });",
     "if (!a) process.exit(3);",
     "await a.fill(" + JSON.stringify(sessions) + ", [" + JSON.stringify(join(sessions, "a.jsonl")) + "]);",
-    'console.log(JSON.stringify(a.search("node_modules", 10, () => false, undefined, Infinity).map((h) => h.text)));',
+    'console.log(JSON.stringify(a.search("node_modules", 10, () => false, undefined, Infinity).hits.map((h) => h.text)));',
     "await a.close();",
   ].join("\n");
   const child = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", cwd: root });

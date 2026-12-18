@@ -27,17 +27,6 @@ const SLICE_BUDGET_MS = 8;
 const SLICE_MAX_ROWS = 500;
 /** ...or this many bytes of prompt lines. */
 const SLICE_MAX_BYTES = 1 << 20;
-/**
- * Rowids per millisecond: a prompt's rowid is its time in ms times this, plus a slot, so rowid
- * order is time order and FTS5 returns matches newest first from its index, with no sort. 1024
- * prompts in one millisecond is far beyond typing; past that a row takes the nearest free rowid
- * below its millisecond. Safe integers hold such rowids until the year 2255.
- */
-export const SLOTS_PER_MS = 1024;
-
-/** The first rowid of a timestamp's millisecond. */
-export const rowidBase = (timestamp: number) => Math.max(0, Math.floor(timestamp)) * SLOTS_PER_MS;
-
 /** Observes a committed slice; the writer waits for a returned promise before going on (lockstep for tests). */
 export type Observer = (rows: number) => void | Promise<void>;
 
@@ -90,17 +79,6 @@ export class ArchiveWriter {
 
   private markDirty(): void {
     this.sql("INSERT INTO meta(key, value) VALUES('dirty', '1') ON CONFLICT(key) DO NOTHING").run();
-  }
-
-  /** The rowid for a prompt at `timestamp`: the next slot of its millisecond, else the nearest free rowid below it. */
-  private rowidFor(timestamp: number): number {
-    const base = rowidBase(timestamp);
-    const top = (this.sql("SELECT max(id) AS m FROM rows WHERE id BETWEEN ? AND ?").get(base, base + SLOTS_PER_MS - 1) as { m: number | null }).m;
-    if (top === null) return base;
-    if (top < base + SLOTS_PER_MS - 1) return top + 1;
-    let below = base - 1;
-    while (this.sql("SELECT 1 FROM rows WHERE id = ?").get(below)) below--;
-    return below;
   }
 
   /** Deletes a file's rows in row-capped slices; "done" once none are left. */
@@ -251,8 +229,8 @@ export class ArchiveWriter {
             prompt = undefined;
           }
           if (prompt) {
-            const row = this.rowidFor(prompt.timestamp);
-            this.sql("INSERT INTO rows(id, file, ts) VALUES(?, ?, ?)").run(row, id, prompt.timestamp);
+            // Dense rowids in arrival order: time-encoded ones made the index's rowid deltas large (16-37% bigger on disk).
+            const row = Number(this.sql("INSERT INTO rows(file, ts) VALUES(?, ?)").run(id, prompt.timestamp).lastInsertRowid);
             this.sql("INSERT INTO prompts(rowid, text) VALUES(?, ?)").run(row, prompt.text);
             rows++;
             size += span.end - span.start;
