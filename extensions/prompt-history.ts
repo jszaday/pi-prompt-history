@@ -91,6 +91,7 @@ class HistorySearchComponent implements Focusable {
       this.refreshKnown();
       this.updateFilter();
       this.selected = reselect(this.selected, selectedText, this.filtered, this.userMoved);
+      this.prefetchArchive();
       this.requestRender();
     });
     void this.store.load();
@@ -242,6 +243,7 @@ class HistorySearchComponent implements Focusable {
     this.selected = 0;
     this.userMoved = false;
     this.updateFilter();
+    this.prefetchArchive();
     this.requestRender();
   }
 
@@ -258,9 +260,11 @@ class HistorySearchComponent implements Focusable {
         if (!synchronous) this.requestRender();
       },
       onDone: () => {
-        // A short list may already leave the selection near the end: fetch ahead now.
+        // A short list may already leave the selection near the end: fetch ahead. On the starting
+        // tick the caller does that once it has settled the selection.
+        if (synchronous) return;
         this.prefetchArchive();
-        if (!synchronous) this.requestRender();
+        this.requestRender();
       },
     });
     synchronous = false;

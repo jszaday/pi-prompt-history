@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { DatabaseSync } from "node:sqlite";
 import { ARCHIVE_PAGE_SIZE, ARCHIVE_PREFETCH_ROWS, ArchiveLister } from "../extensions/archive-known.ts";
 import { ArchiveSearchRunner } from "../extensions/archive-search-runner.ts";
 import { type ArchiveHit, defaultArchivePath, openArchive, type PromptArchive } from "../extensions/history-archive.ts";
@@ -18,6 +19,8 @@ const EPOCH = Date.UTC(2026, 0, 1);
 const rec = (text: string, ms: number) => JSON.stringify({ type: "message", id: "e" + ms + "-" + text.length, timestamp: new Date(EPOCH + ms).toISOString(), message: { role: "user", content: text } });
 const OLD = Math.floor(Date.now() / 1000) - 3600;
 let counter = 0;
+/** The database path of the archive archiveOf built last. */
+let lastDb = "";
 
 async function archiveOf(prompts: [string, number][]): Promise<PromptArchive> {
   const dir = join(root, "case" + counter++, "sessions");
@@ -25,7 +28,8 @@ async function archiveOf(prompts: [string, number][]): Promise<PromptArchive> {
   const file = join(dir, "a.jsonl");
   writeFileSync(file, prompts.map(([t, ms]) => rec(t, ms) + "\n").join(""));
   utimesSync(file, OLD, OLD);
-  const archive = await openArchive(defaultArchivePath(dir));
+  lastDb = defaultArchivePath(dir);
+  const archive = await openArchive(lastDb);
   assert.ok(archive);
   await archive.fill(dir, await collectSessionFiles(dir));
   return archive;
@@ -145,7 +149,17 @@ test("a new query or a cancel during a page fetch stops it: no rows arrive late"
     assert.equal(third.length, ARCHIVE_PAGE_SIZE, "one page: the queued fetch was dropped");
     assert.equal(thirdDone, 1, "and it reported nothing");
     l.near(0);
-    l.cancel();
+    // A write after the paused search's snapshot: while that snapshot is held, a truncating checkpoint is busy.
+    const probe = new DatabaseSync(lastDb);
+    try {
+      probe.exec("PRAGMA busy_timeout = 0");
+      probe.prepare("INSERT INTO meta(key, value) VALUES('probe', '1') ON CONFLICT(key) DO UPDATE SET value = value + 1").run();
+      assert.equal((probe.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as { busy: number }).busy, 1, "control: the paused page holds a snapshot");
+      l.cancel();
+      assert.equal((probe.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as { busy: number }).busy, 0, "cancel released it");
+    } finally {
+      probe.close();
+    }
     const after = second.length;
     ticks.drain();
     assert.equal(second.length, after);
