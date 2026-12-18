@@ -29,6 +29,7 @@ import { basename, dirname } from "node:path";
 import { HistoryNavigator, reselect } from "./history-navigation.ts";
 import { foldedFilter } from "./fold-match.ts";
 import type { PromptHistoryStore, SearchEntry } from "./history-store.ts";
+import { defaultCachePath } from "./history-cache.ts";
 import { buildStore } from "./session-history.ts";
 import { claudeHistoryPath, claudeImportEnabled, loadClaudeHistory } from "./claude-history.ts";
 
@@ -470,7 +471,8 @@ export default function (pi: ExtensionAPI) {
     if (ctx.mode !== "tui") return;
 
     current?.dispose();
-    const store = buildStore(resolveSessionsRoot(ctx.sessionManager.getSessionDir()), (message) => ctx.ui.notify(message, "warning"));
+    const sessionsRoot = resolveSessionsRoot(ctx.sessionManager.getSessionDir());
+    const store = buildStore(sessionsRoot, (message) => ctx.ui.notify(message, "warning"), defaultCachePath(sessionsRoot));
     if (claudeImportEnabled(process.env)) {
       const path = claudeHistoryPath(process.env);
       store.setImporter((sink, signal) => loadClaudeHistory(path, sink, signal));
