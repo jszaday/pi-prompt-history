@@ -88,6 +88,11 @@ async function drain(): Promise<void> {
         walkComplete: job.walkComplete,
         onSlice: job.observe ? observed(job.id, "slice") : undefined,
         onDelete: job.observe ? observed(job.id, "delete") : undefined,
+        onBadTime: (file) => {
+          if (reported.has("time")) return;
+          reported.add("time");
+          say("prompt-history: skipped a prompt in " + file + " whose timestamp is past the year 275760 (probably not in milliseconds), so it cannot be searched in the archive; others with such timestamps are skipped without a further notice. Correct the timestamp in the session file to have it archived.");
+        },
       });
       checkpoint();
     } catch (error) {

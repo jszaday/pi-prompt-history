@@ -26,6 +26,14 @@ export const ARCHIVE_SCHEMA_VERSION = 5;
  */
 export const SLOTS_PER_SECOND = 64;
 
+/**
+ * The latest prompt time the archive files (the largest a JavaScript Date holds, about the year
+ * 275760). A later one is a corrupt or mis-scaled timestamp, such as nanoseconds in a milliseconds
+ * field; its rowid would leave the range SQLite and exact JavaScript integers share, so the writer
+ * skips it.
+ */
+export const MAX_ARCHIVE_TIME_MS = 8.64e15;
+
 /** The whole second a prompt's rowid is filed under (negative and non-finite times file under 0). */
 export const secondOf = (timestamp: number) => (Number.isFinite(timestamp) ? Math.floor(Math.max(0, timestamp) / 1000) : 0);
 

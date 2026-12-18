@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { ARCHIVE_PAGE_SIZE, ARCHIVE_PREFETCH_ROWS, ArchiveLister } from "../extensions/archive-known.ts";
 import { ArchiveSearchRunner } from "../extensions/archive-search-runner.ts";
 import { type ArchiveHit, defaultArchivePath, openArchive, type PromptArchive } from "../extensions/history-archive.ts";
+import { dedupeKey } from "../extensions/history-store.ts";
 import { collectSessionFiles } from "../extensions/session-loader.ts";
 
 // The overlay lists archive matches a page at a time (ARCHIVE_PAGE_SIZE), fetching the next page
@@ -61,7 +62,7 @@ interface Listed {
 /** A lister whose search steps one row at a time (budget 0) on a manual schedule. */
 function lister(entries: { text: string }[] = []) {
   const ticks = manual();
-  const l = new ArchiveLister(() => entries, new ArchiveSearchRunner(ticks.schedule, 0), ticks.schedule, 0);
+  const l = new ArchiveLister({ stored: (text) => entries.some((e) => dedupeKey(e.text) === dedupeKey(text)), imported: () => [] }, new ArchiveSearchRunner(ticks.schedule, 0), ticks.schedule, 0);
   const listed: Listed = { rows: [], done: 0 };
   const listener = { onRows: (hits: ArchiveHit[]) => listed.rows.push(...hits), onDone: () => listed.done++ };
   return { l, ticks, listed, listener };

@@ -17,7 +17,7 @@ import { lstat, stat } from "node:fs/promises";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { type FileRecord, type Gap, readGap, sameRecord } from "./archive-gap.ts";
-import { isBusy, isGone, SLOTS_PER_SECOND, secondOf } from "./archive-sqlite.ts";
+import { isBusy, isGone, MAX_ARCHIVE_TIME_MS, SLOTS_PER_SECOND, secondOf } from "./archive-sqlite.ts";
 import type { PromptExtractor } from "./session-loader.ts";
 import { extractUserPrompt, userMessageSpans } from "./session-prompts.ts";
 
@@ -37,11 +37,21 @@ export interface WriterFillOptions {
   walkComplete?: boolean;
   onSlice?: Observer;
   onDelete?: Observer;
+  /** Called with a file's path for each prompt skipped because its time is past MAX_ARCHIVE_TIME_MS. */
+  onBadTime?: (path: string) => void;
 }
 
 export class ArchiveWriter {
   private readonly db: DatabaseSync;
   private readonly statements = new Map<string, StatementSync>();
+  /**
+   * For a second whose slots were found full, the first later second that had room then. Rows
+   * without a time all file under second 0, so without this each would re-check every full second
+   * before it (quadratic). Skipping forward is safe: a second that has room again later is merely
+   * not reused, and the second chosen is always checked live.
+   */
+  private readonly spillFrom = new Map<number, number>();
+  private onBadTime: ((path: string) => void) | undefined;
 
   constructor(db: DatabaseSync) {
     this.db = db;
@@ -90,12 +100,15 @@ export class ArchiveWriter {
    * text and time inside the read snapshot its statement holds until it ends (history-archive.ts).
    */
   private rowidFor(timestamp: number): number {
-    for (let second = secondOf(timestamp); ; second++) {
+    const own = secondOf(timestamp);
+    for (let second = this.spillFrom.get(own) ?? own; ; second++) {
       const first = second * SLOTS_PER_SECOND;
       const last = first + SLOTS_PER_SECOND - 1;
       const top = (this.sql("SELECT max(id) AS m FROM rows WHERE id BETWEEN ? AND ?").get(first, last) as { m: number | null }).m;
-      if (top === null) return first;
-      if (top < last) return top + 1;
+      if (top === null || top < last) {
+        if (second !== own) this.spillFrom.set(own, second);
+        return top === null ? first : top + 1;
+      }
     }
   }
 
@@ -146,8 +159,9 @@ export class ArchiveWriter {
     }
   }
 
-  async fill(root: string, files: string[], { stop, walkComplete = true, onSlice, onDelete }: WriterFillOptions): Promise<void> {
+  async fill(root: string, files: string[], { stop, walkComplete = true, onSlice, onDelete, onBadTime }: WriterFillOptions): Promise<void> {
     const extract = extractUserPrompt;
+    this.onBadTime = onBadTime;
     if (stop()) return;
     const salt = (this.sql("SELECT value FROM meta WHERE key = 'salt'").get() as { value: string }).value;
     const storedRoot = (this.sql("SELECT value FROM meta WHERE key = 'root'").get() as { value: string } | undefined)?.value;
@@ -248,6 +262,11 @@ export class ArchiveWriter {
           try {
             prompt = extract(JSON.parse(bytes.toString("utf8", span.start, span.end)));
           } catch {
+            prompt = undefined;
+          }
+          if (prompt && !(prompt.timestamp <= MAX_ARCHIVE_TIME_MS)) {
+            // Consumed but not archived: the file's record moves past it like any other line.
+            this.onBadTime?.(gap.path);
             prompt = undefined;
           }
           if (prompt) {

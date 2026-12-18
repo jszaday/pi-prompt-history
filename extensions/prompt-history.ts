@@ -56,8 +56,17 @@ function resolveSessionsRoot(sessionDir: string): string {
   return looksPerCwd && basename(parent) === "sessions" ? parent : sessionDir;
 }
 
-class HistorySearchComponent implements Focusable {
+/** The Ctrl+R search overlay (exported for tests). */
+export class HistorySearchComponent implements Focusable {
   focused = false;
+  private readonly theme: Theme;
+  private readonly tui: TUI;
+  private readonly store: PromptHistoryStore;
+  private readonly direction: SearchDirection;
+  private readonly draft: string;
+  private readonly commit: (text: string, accepted: boolean) => void;
+  private readonly done: (result: string | undefined) => void;
+  private readonly archive: () => PromptArchive | undefined;
 
   private query = "";
   private cursor = 0;
@@ -66,21 +75,32 @@ class HistorySearchComponent implements Focusable {
   private userMoved = false;
   private killBuffer = "";
   private baseEntries: SearchEntry[];
-  /** Archive matches listed after the store's; it builds the store's dedupe keys only when an archive search needs them. */
-  private readonly archiveLister = new ArchiveLister(() => this.baseEntries);
+  /** Archive matches listed after the store's, skipping any the store or the imported prompts already list. */
+  private readonly archiveLister = new ArchiveLister({
+    stored: (text) => this.store.has(text),
+    imported: () => this.baseEntries.filter((e) => e.source !== undefined),
+  });
   private unsubscribe: () => void;
   private filtered: ListedEntry[];
 
   constructor(
-    private readonly theme: Theme,
-    private readonly tui: TUI,
-    private readonly store: PromptHistoryStore,
-    private readonly direction: SearchDirection,
-    private readonly draft: string,
-    private readonly commit: (text: string, accepted: boolean) => void,
-    private readonly done: (result: string | undefined) => void,
-    private readonly archive: () => PromptArchive | undefined,
+    theme: Theme,
+    tui: TUI,
+    store: PromptHistoryStore,
+    direction: SearchDirection,
+    draft: string,
+    commit: (text: string, accepted: boolean) => void,
+    done: (result: string | undefined) => void,
+    archive: () => PromptArchive | undefined,
   ) {
+    this.theme = theme;
+    this.tui = tui;
+    this.store = store;
+    this.direction = direction;
+    this.draft = draft;
+    this.commit = commit;
+    this.done = done;
+    this.archive = archive;
     this.baseEntries = this.store.searchEntriesDescending();
     this.refreshKnown();
     this.filtered = this.baseEntries;
@@ -98,7 +118,7 @@ class HistorySearchComponent implements Focusable {
   }
 
   private refreshKnown(): void {
-    this.archiveLister.refresh(this.store.loaded ? this.store.entriesDescending().at(-1)?.timestamp : undefined);
+    this.archiveLister.refresh(this.store.loaded ? this.store.entriesDescending().at(-1)?.timestamp : undefined, this.archive() !== undefined);
   }
 
   private close(result: string | undefined): void {
@@ -394,14 +414,13 @@ class PromptHistoryEditor extends CustomEditor {
   // Unique name: the base Editor already has private `historyIndex`/
   // `historyDraft` fields, and sharing those names would clobber our state.
   private readonly promptHistory: HistoryNavigator;
+  private readonly historyKeybindings: KeybindingsManager;
+  private readonly store: PromptHistoryStore;
 
-  constructor(
-    tui: TUI,
-    theme: EditorTheme,
-    private readonly historyKeybindings: KeybindingsManager,
-    private readonly store: PromptHistoryStore,
-  ) {
+  constructor(tui: TUI, theme: EditorTheme, historyKeybindings: KeybindingsManager, store: PromptHistoryStore) {
     super(tui, theme, historyKeybindings);
+    this.historyKeybindings = historyKeybindings;
+    this.store = store;
     this.promptHistory = new HistoryNavigator(store, {
       getDraftText: () => this.getExpandedText(),
       setText: (text) => this.setText(text),

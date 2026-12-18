@@ -1,36 +1,58 @@
 /**
  * The overlay's side of the archive search (prompt-history.ts), kept free of pi so it can be
- * tested: which matches to skip and where to start. The capped store's dedupe keys skip archive
- * matches already listed; building them is a pass over up to MAX_HISTORY prompts, so they are
- * built on the first lookup, which only an archive search makes, and dropped when the store
- * changes. No pi imports.
+ * tested: which matches to skip and where to start. Archive matches already listed are skipped:
+ * the store's own prompts by the store's dedupe index (kept as prompts arrive, so no pass over up
+ * to MAX_HISTORY prompts lands on a keystroke), imported prompts by keys built here, once per
+ * entry, on a tick after the store changes. No pi imports.
  */
 
 import { ArchiveSearchRunner } from "./archive-search-runner.ts";
 import type { ArchiveHit, ArchiveSearchStep, PromptArchive } from "./history-archive.ts";
 import { dedupeKey } from "./history-store.ts";
 
+/** The prompts the overlay lists, as the archive search needs them. */
+export interface ListedTexts {
+  /** Whether the store holds the prompt, by its dedupe key (PromptHistoryStore.has). */
+  stored(text: string): boolean;
+  /** The imported prompts listed (from another tool). Entries are only ever added, never removed. */
+  imported(): readonly { text: string }[];
+}
+
 export class KnownTexts {
-  private keys: Set<string> | undefined;
-  private readonly entries: () => readonly { text: string }[];
+  private readonly keys = new Set<string>();
+  /** Imported entries already keyed, so a sync keys only new ones. */
+  private readonly keyed = new WeakSet<object>();
+  private stale = true;
+  private readonly listed: ListedTexts;
 
-  /** @param entries The prompts already listed, read when the keys are next built. */
-  constructor(entries: () => readonly { text: string }[]) {
-    this.entries = entries;
+  constructor(listed: ListedTexts) {
+    this.listed = listed;
   }
 
-  /** Whether the keys are built (tests). */
+  /** Whether the imported keys are up to date (tests). */
   get built(): boolean {
-    return this.keys !== undefined;
+    return !this.stale;
   }
 
-  /** Drops the keys; the next lookup rebuilds them from the current entries. */
+  /** Marks the imported keys out of date; the next sync or lookup adds keys for new entries. */
   reset(): void {
-    this.keys = undefined;
+    this.stale = true;
+  }
+
+  /** Keys imported entries not keyed yet. Keys are never dropped: an imported entry stays listed or is held by the store. */
+  sync(): void {
+    if (!this.stale) return;
+    this.stale = false;
+    for (const entry of this.listed.imported()) {
+      if (this.keyed.has(entry)) continue;
+      this.keyed.add(entry);
+      this.keys.add(dedupeKey(entry.text));
+    }
   }
 
   has(text: string): boolean {
-    this.keys ??= new Set(this.entries().map((e) => dedupeKey(e.text)));
+    if (this.listed.stored(text)) return true;
+    this.sync();
     return this.keys.has(dedupeKey(text));
   }
 }
@@ -68,19 +90,20 @@ export class ArchiveLister {
   /** Rows the current page may still list. */
   private room = 0;
   private fetchScheduled = false;
+  private syncScheduled = false;
   private generation = 0;
 
   /**
-   * @param schedule Runs a page fetch on a later tick (tests pass a manual one).
+   * @param schedule Runs a page fetch, or the imported keys' sync, on a later tick (tests pass a manual one).
    * @param budgetMs Each first step's budget (tests); the default is the archive's.
    */
   constructor(
-    entries: () => readonly { text: string }[],
+    listed: ListedTexts,
     runner: ArchiveSearchRunner = new ArchiveSearchRunner(),
     schedule: (run: () => void) => void = (run) => void setImmediate(run),
     budgetMs?: number,
   ) {
-    this.known = new KnownTexts(entries);
+    this.known = new KnownTexts(listed);
     this.runner = runner;
     this.schedule = schedule;
     this.budgetMs = budgetMs;
@@ -97,9 +120,17 @@ export class ArchiveLister {
   }
 
   /** The store changed: its keys are rebuilt on the next lookup, and `oldest` is its oldest time once loaded. */
-  refresh(oldest: number | undefined): void {
+  refresh(oldest: number | undefined, archived: boolean): void {
     this.known.reset();
     this.oldest = oldest;
+    // Off the notifying call, and once for a burst of notifications while history loads.
+    if (archived && !this.syncScheduled) {
+      this.syncScheduled = true;
+      this.schedule(() => {
+        this.syncScheduled = false;
+        this.known.sync();
+      });
+    }
   }
 
   /**

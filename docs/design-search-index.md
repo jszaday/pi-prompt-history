@@ -163,7 +163,7 @@ Table 7. The archive in the extension, second implementation (time-encoded rowid
 
 | | ASCII | Scrambled non-ASCII (about 19% of letters replaced at random by accented Latin, Cyrillic, CJK or emoji) |
 |---|---|---|
-| First fill, in the background | 169 s | 311 s |
+| First fill, in the background (one run each) | 169 s | 311 s |
 | Capped load finishes at | 0.66 s | 1.21 s |
 | Archive rows against corpus prompts | equal | equal |
 | Database, ratio to prompt text (UTF-8 bytes) | 1.89 GB, 3.95x | 3.18 GB, 5.71x |
@@ -171,7 +171,7 @@ Table 7. The archive in the extension, second implementation (time-encoded rowid
 | Warm reload, nothing changed | 725 ms | 1,418 ms |
 | Archive part of a keystroke, max | 8.3-10.9 ms | 8.3-8.7 ms |
 
-The keystroke maximum is an artifact: the search stopped at its 8 ms budget, so the measured maximum was the budget itself, and about half of the archive calls stopped early (on the non-ASCII corpus the median result count was 1-38 where up to 200 matches existed). The uncut query has p99 up to 48 ms on the scrambled corpus. The first build in the extension takes 152-311 s at 8.2 GB, not the 33-59 s (insert plus optimize) of the standalone probe in Table 6, which excludes extraction and the main-thread slicing.
+The keystroke maximum is an artifact: the search stopped at its 8 ms budget, so the measured maximum was the budget itself, and about half of the archive calls stopped early (on the non-ASCII corpus the median result count was 1-38 where up to 200 matches existed). The uncut query has p99 up to 48 ms on the scrambled corpus. The first build in the extension took 152-311 s at 8.2 GB (one run per corpus and implementation), not the 33-59 s (insert plus optimize) of the standalone probe in Table 6, which excludes extraction and the main-thread slicing.
 
 A standalone size experiment then built each variant as a bare FTS5 trigram table (secure-delete on, no optimize, side tables not counted) on both corpora (Linux, Node 22.19.0; query p99 over n=20 per query length, lengths 3-8); match counts equal a substring scan in every variant.
 
@@ -202,7 +202,7 @@ Table 8a. The dense-rowid scheme against its pre-registered outcomes (synthetic 
 | Whole database against prompt text (UTF-8) | 3.38x | 3.15x |
 | Uncut archive query, pooled p99, runs 1/2/3 | 34.3 / 29.9 / 29.5 ms | 88.3 / 89.6 / 85.4 ms |
 | Longest single search step, p99 (max) | 10.1-10.6 ms (26) | 14-21 ms (180) |
-| First fill, in the worker | 162 s | 193 s |
+| First fill, in the worker (one run each, not three) | 162 s | 193 s |
 | Main-thread stall during the fill, p99 (max) | 1.1 ms (71) | 1.1 ms (288) |
 | Warm reload stall as measured, archive on against off | 75 against 29 ms | 294 against 27 ms |
 | Archive rows against corpus prompts | equal | equal |
@@ -222,7 +222,7 @@ Table 8b. Seconds-encoded rowids against their pre-registered outcomes.
 | Longest single search step on the main thread, p99 | 9.9-10.2 ms | 13.8-14.4 ms |
 | Resumed search to completion, p99 | 24 ms | 72-82 ms |
 | Warm reload stall, same window, archive off against on | 70-76 against 70-72 ms | 284-287 against 285-290 ms |
-| First fill, in the worker | 159 s | 224 s |
+| First fill, in the worker (one run each, not three) | 159 s | 224 s |
 
 Size passes and p99 fails on both corpora, so the archive does not ship as is; the reload requirement holds. Streaming did not help as expected because the cost lies in reading each listed prompt's text rather than in finding the matches: an exploratory local run on the ASCII corpus took 0.7 ms median for the newest 200 matching rowids against 7.3 ms with their text, the synthetic corpus's prompts being long. A time-partitioned archive, for example one FTS table per month, was the next candidate under outcome (c); the decision below addresses the measured cause instead.
 

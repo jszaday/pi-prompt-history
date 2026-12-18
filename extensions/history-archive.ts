@@ -102,8 +102,6 @@ export async function openArchive(path: string, options: OpenOptions = {}): Prom
     say("prompt-history: cannot start the search archive's worker (" + causeOf(error) + "). Search covers the newest prompts only; unset " + ARCHIVE_ENV + " to stop trying.");
     return undefined;
   }
-  // The worker must never keep pi running; an unfinished slice is rolled back and redone next time.
-  worker.unref();
   const ready = await new Promise<boolean>((resolve) => {
     const onMessage = (message: ToMain) => {
       if (message.type === "problem") say(message.message);
@@ -130,7 +128,8 @@ export async function openArchive(path: string, options: OpenOptions = {}): Prom
   }
   let db: DatabaseSync | undefined;
   try {
-    db = new sqlite.DatabaseSync(path);
+    // Read-only: every write goes through the worker. The worker has created the -wal and -shm files by now, which a read-only WAL connection needs.
+    db = new sqlite.DatabaseSync(path, { readOnly: true });
     db.exec("PRAGMA busy_timeout = 0");
     return new PromptArchive(db, worker, path, say);
   } catch (error) {
@@ -179,6 +178,8 @@ export class PromptArchive {
         resolve();
       }),
     );
+    // An idle worker must never keep the process running. After the listeners: adding a message listener refs the worker again.
+    worker.unref();
   }
 
   private receive(message: ToMain): void {
@@ -204,6 +205,7 @@ export class PromptArchive {
     const fill = this.pending.get(id);
     if (!fill) return;
     this.pending.delete(id);
+    if (this.pending.size === 0 && this.db !== undefined) this.worker?.unref();
     fill.unlisten();
     fill.resolve();
   }
@@ -261,6 +263,8 @@ export class PromptArchive {
     signal?.addEventListener("abort", stop, { once: true });
     const done = new Promise<void>((resolve) => this.pending.set(id, { resolve, onSlice, onDelete, unlisten: () => signal?.removeEventListener("abort", stop) }));
     this.send({ type: "fill", id, root, files, walkComplete, observe: !!(onSlice || onDelete) });
+    // A fill in progress keeps the process alive until it ends (pi itself exits through close()); an idle worker never does.
+    this.worker.ref();
     this.last = done;
     return done;
   }
