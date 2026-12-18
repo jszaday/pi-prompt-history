@@ -4,14 +4,17 @@
  * corrupt file. No pi imports.
  */
 
-import { closeSync, openSync, statSync, unlinkSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, openSync, statSync, unlinkSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 import { newSalt } from "./history-cache.ts";
 
 export type Sqlite = typeof import("node:sqlite");
 
+/** Environment variable that turns the archive on when set to 1, true, on or yes. */
+export const ARCHIVE_ENV = "PI_PROMPT_HISTORY_ARCHIVE";
+
 /** Bumped when the schema changes; an archive of any other version is dropped and rebuilt. */
-export const ARCHIVE_SCHEMA_VERSION = 1;
+export const ARCHIVE_SCHEMA_VERSION = 2;
 
 /** SQLite primary result codes the archive reacts to. */
 const SQLITE_BUSY = 5;
@@ -62,9 +65,13 @@ export async function importSqliteQuietly(): Promise<Sqlite> {
   }
 }
 
-/** Creates the file owner-only before SQLite opens it; SQLite gives its -wal and -shm files the same mode. */
+/**
+ * Creates the file owner-only before SQLite opens it (SQLite gives its -wal and -shm files the
+ * same mode), and tightens all three when they already exist with a looser mode.
+ */
 export function createPrivate(path: string): void {
   closeSync(openSync(path, "a", 0o600));
+  for (const f of archiveFiles(path)) if (existsSync(f)) chmodSync(f, 0o600);
 }
 
 function removeFiles(path: string): void {
@@ -81,10 +88,11 @@ const SCHEMA = [
   "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)",
   "CREATE TABLE files(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, ino INTEGER NOT NULL, size INTEGER NOT NULL, mtime REAL NOT NULL, offset INTEGER NOT NULL, head_len INTEGER NOT NULL, head TEXT NOT NULL, written_at REAL NOT NULL)",
   // Text only; the side table below holds where each row came from and its time, under the same rowid.
+  // The rowid encodes the time (history-archive.ts, rowidFor), so FTS5 returns matches newest first
+  // straight from its index, with no sort.
   "CREATE VIRTUAL TABLE prompts USING fts5(text, tokenize='trigram')",
   "CREATE TABLE rows(id INTEGER PRIMARY KEY, file INTEGER NOT NULL, ts REAL NOT NULL)",
   "CREATE INDEX rows_file ON rows(file)",
-  "CREATE INDEX rows_ts ON rows(ts, id)",
   // A deleted row's trigrams are removed from the index too, not left in older segments.
   "INSERT INTO prompts(prompts, rank) VALUES('secure-delete', 1)",
 ];
@@ -129,3 +137,45 @@ export function recoverCorrupt(path: string, error: unknown, say: (message: stri
   say("prompt-history: the search archive " + fileList(path) + " was corrupt (" + causeOf(error) + "), so those files were deleted. Nothing is lost: it is rebuilt from your session files, and until then search reaches fewer old prompts.");
 }
 
+
+/**
+ * Opens the archive for writing (creating it owner-only), preparing the schema. A corrupt file is
+ * deleted with its -wal and -shm files and recreated empty, since it is rebuilt from the session
+ * files. Undefined, after one notice, when it cannot be opened or another process holds it.
+ */
+export function openWritable(sqlite: Sqlite, path: string, say: (message: string) => void): DatabaseSync | undefined {
+  const attempt = (): DatabaseSync | "busy" => {
+    createPrivate(path);
+    const db = new sqlite.DatabaseSync(path);
+    try {
+      if (!prepareSchema(db)) {
+        db.close();
+        return "busy";
+      }
+      return db;
+    } catch (error) {
+      db.close();
+      throw error;
+    }
+  };
+  try {
+    let db: DatabaseSync | "busy";
+    try {
+      db = attempt();
+    } catch (error) {
+      if (!isCorrupt(error)) throw error;
+      recoverCorrupt(path, error, say);
+      db = attempt();
+    }
+    if (db !== "busy") return db;
+    say("prompt-history: the search archive " + fileList(path) + " is being set up by another process, so this session searches the newest prompts only. The next session uses it.");
+  } catch (error) {
+    say("prompt-history: cannot open the search archive at " + path + " (" + causeOf(error) + "). Search covers the newest prompts only. Make that directory writable, or unset " + ARCHIVE_ENV + ".");
+  }
+  return undefined;
+}
+
+/** The notice for a Node.js without node:sqlite. */
+export function unavailableNotice(error: unknown): string {
+  return "prompt-history: the search archive is unavailable because node:sqlite could not be loaded (" + causeOf(error) + "). Search covers the newest prompts only. Run pi on Node.js 22.19 or newer built with SQLite, or unset " + ARCHIVE_ENV + ".";
+}

@@ -6,43 +6,31 @@
  * decision D3). It is derived data: deleting it loses nothing, the next load
  * rebuilds it from the session files.
  *
- * Each session file has a record modelled on the offset cache's entry (inode,
- * size, mtime, offset past the last archived line, salted head hash), written
- * in the same transaction as that file's rows, so an aborted fill resumes
- * mid-file with no duplicate and no gap. node:sqlite is synchronous, so writes
- * run in short slices with a yield between them. No pi imports.
+ * The main thread holds only a read connection, for search. Every write (fill,
+ * prune, checkpoint) runs in a worker thread with its own connection
+ * (archive-worker.ts, archive-writer.ts); WAL mode lets the two run at once.
+ * No pi imports.
  */
 
 import { existsSync, statSync } from "node:fs";
-import { lstat, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { setImmediate as yieldToEventLoop } from "node:timers/promises";
+import { Worker } from "node:worker_threads";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
-import { archiveFiles, causeOf, createPrivate, fileList, importSqliteQuietly, isBusy, isCorrupt, isGone, prepareSchema, recoverCorrupt, type Sqlite } from "./archive-sqlite.ts";
-import { type FileRecord, type Gap, readGap, sameRecord } from "./archive-gap.ts";
+import type { ToMain, ToWorker } from "./archive-protocol.ts";
+import { ARCHIVE_ENV, archiveFiles, causeOf, fileList, importSqliteQuietly, isBusy, isCorrupt, recoverCorrupt, type Sqlite, unavailableNotice } from "./archive-sqlite.ts";
+import { rowidBase, SLOTS_PER_MS } from "./archive-writer.ts";
 import { dedupeKey } from "./history-store.ts";
-import type { PromptExtractor } from "./session-loader.ts";
-import { userMessageSpans } from "./session-prompts.ts";
 
-/** Environment variable that turns the archive on when set to 1, true, on or yes. */
-export const ARCHIVE_ENV = "PI_PROMPT_HISTORY_ARCHIVE";
-export { ARCHIVE_SCHEMA_VERSION, archiveFiles } from "./archive-sqlite.ts";
+export { ARCHIVE_ENV, ARCHIVE_SCHEMA_VERSION, archiveFiles } from "./archive-sqlite.ts";
 export const ARCHIVE_FILE_NAME = "prompt-history.archive.sqlite";
 /** Shortest query, in characters after trimming, the archive answers: a trigram index cannot match fewer than three. */
 export const ARCHIVE_MIN_QUERY = 3;
 /** Most archive results listed after the capped ones per keystroke; more than a screen, few enough to stay fast. */
 export const ARCHIVE_RESULT_LIMIT = 200;
-
-/** Rows fetched per search page (keyset paging on time, then row id). */
-const PAGE_ROWS = 100;
-/** Most pages one search reads, so a prompt repeated hundreds of times cannot make one keystroke loop long. */
-const PAGE_CAP = 20;
-/** A write slice commits once it has run this long: half a 60 Hz frame, so input and rendering keep up. */
-const SLICE_BUDGET_MS = 8;
-/** ...or once it has inserted this many prompts, so one huge file is spread over many slices. */
-const SLICE_MAX_ROWS = 500;
-/** ...or this many bytes of prompt lines. */
-const SLICE_MAX_BYTES = 1 << 20;
+/** Most matching rows one search reads, so a prompt repeated thousands of times cannot make one keystroke loop long. */
+const SEARCH_MAX_ROWS = 2000;
+/** One search call returns what it has after this long, so a keystroke never waits much past a frame. */
+export const SEARCH_BUDGET_MS = 8;
 
 export interface ArchiveHit {
   text: string;
@@ -57,12 +45,18 @@ export interface OpenOptions {
 }
 
 export interface FillOptions {
-  /** Stops the fill between slices. */
+  /** Stops the fill: the worker finishes its current slice and stops there. */
   signal?: AbortSignal;
   /** False when the walk could not read some directory: nothing is pruned then. */
   walkComplete?: boolean;
-  /** Observes each committed slice with the prompts it inserted (tests and measurements). */
+  /**
+   * Observes each committed slice with the prompts it inserted (tests and measurements). While an
+   * observer is set, the worker waits for it to return before its next slice, so an observer can act
+   * between two slices.
+   */
   onSlice?: (rows: number) => void;
+  /** Observes each committed slice of a pruned or replaced file's deletion, with the rows it removed; waited for like onSlice. */
+  onDelete?: (rows: number) => void;
 }
 
 /** Whether the archive is enabled: off unless the environment variable says yes. */
@@ -83,9 +77,9 @@ export function archiveOffNotice(path: string): string | undefined {
 }
 
 /**
- * Opens (creating, owner-only) the archive at path, or returns undefined with one notice when
- * node:sqlite is missing or the file cannot be opened. A corrupt file is deleted with its -wal and
- * -shm files and recreated empty, since it is rebuilt from the session files. Never rejects.
+ * Opens (creating, owner-only) the archive at path: starts its worker, which prepares the schema,
+ * then opens the read connection. Undefined, after one notice, when node:sqlite is missing or the
+ * file cannot be opened. A corrupt file is deleted and recreated empty. Never rejects.
  */
 export async function openArchive(path: string, options: OpenOptions = {}): Promise<PromptArchive | undefined> {
   const say = (message: string) => {
@@ -99,57 +93,116 @@ export async function openArchive(path: string, options: OpenOptions = {}): Prom
   try {
     sqlite = await (options.importSqlite ?? importSqliteQuietly)();
   } catch (error) {
-    say("prompt-history: the search archive is unavailable because node:sqlite could not be loaded (" + causeOf(error) + "). Search covers the newest prompts only. Run pi on Node.js 22.19 or newer built with SQLite, or unset " + ARCHIVE_ENV + ".");
+    say(unavailableNotice(error));
     return undefined;
   }
-  const attempt = (): DatabaseSync | "busy" => {
-    createPrivate(path);
-    const db = new sqlite.DatabaseSync(path);
-    try {
-      if (!prepareSchema(db)) {
-        db.close();
-        return "busy";
-      }
-      return db;
-    } catch (error) {
-      db.close();
-      throw error;
-    }
-  };
+  let worker: Worker;
   try {
-    let db: DatabaseSync | "busy";
-    try {
-      db = attempt();
-    } catch (error) {
-      if (!isCorrupt(error)) throw error;
-      recoverCorrupt(path, error, say);
-      db = attempt();
-    }
-    if (db === "busy") {
-      say("prompt-history: the search archive " + fileList(path) + " is being set up by another process, so this session searches the newest prompts only. The next session uses it.");
-      return undefined;
-    }
-    return new PromptArchive(db, path, say);
+    // No inherited flags: the parent's (such as --input-type, or a loader) can stop the worker from starting,
+    // and the worker needs none, since Node 22.19 strips types by default.
+    worker = new Worker(new URL("./archive-worker.ts", import.meta.url), { workerData: { path }, execArgv: [] });
   } catch (error) {
-    say("prompt-history: cannot open the search archive at " + path + " (" + causeOf(error) + "). Search covers the newest prompts only. Make that directory writable, or unset " + ARCHIVE_ENV + ".");
+    say("prompt-history: cannot start the search archive's worker (" + causeOf(error) + "). Search covers the newest prompts only; unset " + ARCHIVE_ENV + " to stop trying.");
+    return undefined;
+  }
+  // The worker must never keep pi running; an unfinished slice is rolled back and redone next time.
+  worker.unref();
+  const ready = await new Promise<boolean>((resolve) => {
+    const onMessage = (message: ToMain) => {
+      if (message.type === "problem") say(message.message);
+      else if (message.type === "ready" || message.type === "failed") settle(message.type === "ready");
+    };
+    const onError = (error: unknown) => {
+      say("prompt-history: the search archive's worker failed to start (" + causeOf(error) + "). Search covers the newest prompts only; unset " + ARCHIVE_ENV + " to stop trying.");
+      settle(false);
+    };
+    const onExit = () => settle(false);
+    const settle = (ok: boolean) => {
+      worker.off("message", onMessage);
+      worker.off("error", onError);
+      worker.off("exit", onExit);
+      resolve(ok);
+    };
+    worker.on("message", onMessage);
+    worker.on("error", onError);
+    worker.on("exit", onExit);
+  });
+  if (!ready) {
+    void worker.terminate();
+    return undefined;
+  }
+  try {
+    const db = new sqlite.DatabaseSync(path);
+    db.exec("PRAGMA busy_timeout = 0");
+    return new PromptArchive(db, worker, path, say);
+  } catch (error) {
+    worker.postMessage({ type: "close" } satisfies ToWorker);
+    say("prompt-history: cannot read the search archive at " + path + " (" + causeOf(error) + "). Search covers the newest prompts only; delete the archive's files to rebuild it, or unset " + ARCHIVE_ENV + ".");
     return undefined;
   }
 }
 
+interface PendingFill {
+  resolve: () => void;
+  onSlice?: (rows: number) => void;
+  onDelete?: (rows: number) => void;
+  unlisten: () => void;
+}
+
 export class PromptArchive {
   private db: DatabaseSync | undefined;
+  private worker: Worker | undefined;
   private readonly path: string;
   private readonly say: (message: string) => void;
   private readonly ino: number;
-  private pending: Promise<void> = Promise.resolve();
-  private readonly reported = new Set<string>();
   private readonly statements = new Map<string, StatementSync>();
+  private readonly pending = new Map<number, PendingFill>();
+  private nextId = 1;
+  private last: Promise<void> = Promise.resolve();
+  private readonly exited: Promise<void>;
 
-  constructor(db: DatabaseSync, path: string, say: (message: string) => void) {
+  constructor(db: DatabaseSync, worker: Worker, path: string, say: (message: string) => void) {
     this.db = db;
+    this.worker = worker;
     this.path = path;
     this.say = say;
     this.ino = statSync(path).ino;
+    worker.on("message", (message: ToMain) => this.receive(message));
+    worker.on("error", (error) => this.say("prompt-history: the search archive's worker failed (" + causeOf(error) + "). Search still covers what the archive holds; the next session retries the update."));
+    this.exited = new Promise((resolve) =>
+      worker.once("exit", () => {
+        this.worker = undefined;
+        for (const id of [...this.pending.keys()]) this.finish(id);
+        resolve();
+      }),
+    );
+  }
+
+  private receive(message: ToMain): void {
+    if (message.type === "problem") {
+      this.say(message.message);
+    } else if (message.type === "done") {
+      this.finish(message.id);
+    } else if (message.type === "slice" || message.type === "delete") {
+      const fill = this.pending.get(message.id);
+      try {
+        (message.type === "slice" ? fill?.onSlice : fill?.onDelete)?.(message.rows);
+      } finally {
+        this.send({ type: "ack" });
+      }
+    }
+  }
+
+  private send(message: ToWorker): void {
+    this.worker?.postMessage(message);
+  }
+
+  private finish(id: number): void {
+    const fill = this.pending.get(id);
+    if (!fill) return;
+    this.pending.delete(id);
+    fill.unlisten();
+    fill.resolve();
   }
 
   private sql(text: string): StatementSync {
@@ -161,20 +214,17 @@ export class PromptArchive {
     return statement;
   }
 
-  private once(kind: string, message: string): void {
-    if (this.reported.has(kind)) return;
-    this.reported.add(kind);
-    this.say(message);
-  }
-
   /** Archived prompt lines (tests and measurements). */
   count(): number {
     if (!this.db) return 0;
     return Number((this.sql("SELECT count(*) AS n FROM rows").get() as { n: number }).n);
   }
 
-  /** Ends the archive's use; a running fill stops at its next slice. Idempotent. */
-  close(): void {
+  /**
+   * Ends the archive's use: closes the read connection and asks the worker to stop after its
+   * current slice. Resolves when the worker has closed its connection. Idempotent.
+   */
+  close(): Promise<void> {
     const db = this.db;
     this.db = undefined;
     this.statements.clear();
@@ -183,241 +233,80 @@ export class PromptArchive {
     } catch {
       // Already closed.
     }
+    // Whoever awaits the close keeps the process alive until the worker has closed its connection.
+    this.worker?.ref();
+    this.send({ type: "close" });
+    return this.exited;
   }
 
   /** Resolves when every fill started so far has ended. */
   settled(): Promise<void> {
-    return this.pending;
+    return this.last;
   }
 
-  /** Handles an error from a statement: a corrupt archive is deleted, anything else is reported once. */
-  private fault(error: unknown, during: string): void {
-    if (isCorrupt(error)) {
-      this.close();
-      try {
-        recoverCorrupt(this.path, error, this.say, this.ino);
-      } catch {
-        // Could not delete it; the next open finds it corrupt again and retries.
-      }
-      return;
+  /**
+   * Asks the worker to bring the archive up to date with `files` (the loader's walk of `root`):
+   * archive what each file gained since its record, re-archive a replaced file, prune records of
+   * files that are gone, then checkpoint. Resolves when that fill has ended; never rejects. Fills
+   * run one after another.
+   */
+  fill(root: string, files: string[], options: FillOptions = {}): Promise<void> {
+    const { signal, walkComplete = true, onSlice, onDelete } = options;
+    if (!this.worker || signal?.aborted) return this.last;
+    const id = this.nextId++;
+    const stop = () => this.send({ type: "stop", id });
+    signal?.addEventListener("abort", stop, { once: true });
+    const done = new Promise<void>((resolve) => this.pending.set(id, { resolve, onSlice, onDelete, unlisten: () => signal?.removeEventListener("abort", stop) }));
+    this.send({ type: "fill", id, root, files, walkComplete, observe: !!(onSlice || onDelete) });
+    this.last = done;
+    return done;
+  }
+
+  /** Handles an error from the read connection: a corrupt archive is closed and deleted, to be rebuilt next session. */
+  private fault(error: unknown): void {
+    if (!isCorrupt(error)) return;
+    void this.close();
+    try {
+      recoverCorrupt(this.path, error, this.say, this.ino);
+    } catch {
+      // Could not delete it; the next open finds it corrupt again and retries.
     }
-    this.once(during, "prompt-history: the search archive at " + this.path + " failed while " + during + " (" + causeOf(error) + "). Search still covers the newest prompts; the next session retries the archive.");
   }
 
   /**
    * Prompts containing `query` (case-insensitive, at least ARCHIVE_MIN_QUERY characters), newest
    * first, each text once (by the store's dedupe key), skipping those `isKnown` says are listed
-   * already. Empty when the archive is closed or busy: that keystroke shows capped results only.
+   * already. Bounded by SEARCH_MAX_ROWS rows read and by `budgetMs`, after which it returns what it
+   * has. Empty when the archive is closed or busy: that keystroke shows capped results only.
    * `notAfter` skips rows newer than that time: a fully loaded store holds every prompt newer than
-   * its oldest entry, so paging starts there instead of reading through rows it would skip.
+   * its oldest entry, so the walk starts there instead of reading through rows it would skip.
    */
-  search(query: string, limit: number, isKnown: (text: string) => boolean, notAfter?: number): ArchiveHit[] {
+  search(query: string, limit: number, isKnown: (text: string) => boolean, notAfter?: number, budgetMs: number = SEARCH_BUDGET_MS): ArchiveHit[] {
     const q = query.trim();
     if (!this.db || [...q].length < ARCHIVE_MIN_QUERY || limit <= 0) return [];
     const match = '"' + q.replaceAll('"', '""') + '"';
-    const out: ArchiveHit[] = [];
+    const start = notAfter === undefined ? Number.MAX_SAFE_INTEGER : rowidBase(notAfter) + SLOTS_PER_MS - 1;
+    const found: { id: number; text: string }[] = [];
     const seen = new Set<string>();
+    const started = performance.now();
     try {
-      let cursor: { ts: number; id: number } | undefined = notAfter === undefined ? undefined : { ts: notAfter, id: Number.MAX_SAFE_INTEGER };
-      for (let page = 0; page < PAGE_CAP && out.length < limit; page++) {
-        const rows = (
-          cursor
-            ? this.sql(
-                "SELECT r.id AS id, r.ts AS ts, p.text AS text FROM prompts p JOIN rows r ON r.id = p.rowid WHERE prompts MATCH ? AND (r.ts < ? OR (r.ts = ? AND r.id < ?)) ORDER BY r.ts DESC, r.id DESC LIMIT ?",
-              ).all(match, cursor.ts, cursor.ts, cursor.id, PAGE_ROWS)
-            : this.sql("SELECT r.id AS id, r.ts AS ts, p.text AS text FROM prompts p JOIN rows r ON r.id = p.rowid WHERE prompts MATCH ? ORDER BY r.ts DESC, r.id DESC LIMIT ?").all(
-                match,
-                PAGE_ROWS,
-              )
-        ) as unknown as { id: number; ts: number; text: string }[];
-        for (const row of rows) {
-          const key = dedupeKey(row.text);
-          if (seen.has(key)) continue;
-          seen.add(key);
-          if (isKnown(row.text)) continue;
-          out.push({ text: row.text, timestamp: row.ts });
-          if (out.length >= limit) break;
-        }
-        if (rows.length < PAGE_ROWS) break;
-        const last = rows[rows.length - 1]!;
-        cursor = { ts: last.ts, id: last.id };
+      // The rowid encodes time (archive-writer.ts), so FTS5 streams matches newest first from its index: no join, no sort.
+      const rows = this.sql("SELECT rowid AS id, text FROM prompts WHERE prompts MATCH ? AND rowid <= ? ORDER BY rowid DESC").iterate(match, start) as Iterable<{ id: number; text: string }>;
+      let read = 0;
+      for (const row of rows) {
+        if (++read > SEARCH_MAX_ROWS || performance.now() - started >= budgetMs) break;
+        const key = dedupeKey(row.text);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (isKnown(row.text)) continue;
+        found.push(row);
+        if (found.length >= limit) break;
       }
+      // The exact time is read only for the rows returned.
+      return found.map((row) => ({ text: row.text, timestamp: (this.sql("SELECT ts FROM rows WHERE id = ?").get(row.id) as { ts: number } | undefined)?.ts ?? 0 }));
     } catch (error) {
-      if (!isBusy(error)) this.fault(error, "searching");
+      if (!isBusy(error)) this.fault(error);
       return [];
     }
-    return out;
-  }
-
-  /**
-   * Brings the archive up to date with `files` (the loader's walk of `root`): archives what each
-   * file gained since its record, re-archives a replaced file, and prunes records of files that
-   * are gone. Never rejects. Fills run one after another.
-   */
-  fill(root: string, files: string[], extract: PromptExtractor, options: FillOptions = {}): Promise<void> {
-    const run = this.pending.then(() => this.runFill(root, files, extract, options)).catch((error) => this.fault(error, "updating"));
-    this.pending = run;
-    return run;
-  }
-
-  private stopped(signal: AbortSignal | undefined): boolean {
-    return !this.db || !!signal?.aborted;
-  }
-
-  private record(path: string): FileRecord | undefined {
-    return this.sql("SELECT * FROM files WHERE path = ?").get(path) as FileRecord | undefined;
-  }
-
-  /** Begins a write; false when another process holds the lock (this load's fill is then skipped). */
-  private begin(): boolean {
-    try {
-      this.db!.exec("BEGIN IMMEDIATE");
-      return true;
-    } catch (error) {
-      if (isBusy(error)) return false;
-      throw error;
-    }
-  }
-
-  private inTransaction<T>(work: () => T): T {
-    try {
-      const result = work();
-      this.db!.exec("COMMIT");
-      return result;
-    } catch (error) {
-      if (this.db?.isTransaction) this.db.exec("ROLLBACK");
-      throw error;
-    }
-  }
-
-  private async runFill(root: string, files: string[], extract: PromptExtractor, { signal, walkComplete = true, onSlice }: FillOptions): Promise<void> {
-    if (this.stopped(signal)) return;
-    const salt = (this.sql("SELECT value FROM meta WHERE key = 'salt'").get() as { value: string }).value;
-    const storedRoot = (this.sql("SELECT value FROM meta WHERE key = 'root'").get() as { value: string } | undefined)?.value;
-    const records = new Map<string, FileRecord>();
-    for (const row of this.sql("SELECT * FROM files").all() as unknown as FileRecord[]) records.set(row.path, row);
-
-    for (const file of files) {
-      if (this.stopped(signal)) return;
-      let gap: Gap | undefined;
-      try {
-        gap = await readGap(file, records.get(file), salt);
-      } catch (error) {
-        // Gone or unreadable now: the loader already counted it; a gone one is pruned below.
-        if (!isGone(error)) continue;
-      }
-      if (!gap) continue;
-      const done = await this.archiveGap(gap, records.get(file), extract, signal, onSlice);
-      if (done === "busy") return;
-      await yieldToEventLoop();
-    }
-    if (this.stopped(signal)) return;
-
-    const rootExists = await stat(root).then(
-      (st) => st.isDirectory(),
-      () => false,
-    );
-    if (walkComplete && rootExists && storedRoot === root) {
-      const walked = new Set(files);
-      let pruned = 0;
-      for (const [path, record] of records) {
-        if (walked.has(path)) continue;
-        const gone = await lstat(path).then(
-          () => false,
-          (error) => isGone(error),
-        );
-        if (!gone || this.stopped(signal)) continue;
-        if (!this.begin()) return;
-        this.inTransaction(() => {
-          this.sql("DELETE FROM prompts WHERE rowid IN (SELECT id FROM rows WHERE file = ?)").run(record.id);
-          this.sql("DELETE FROM rows WHERE file = ?").run(record.id);
-          this.sql("DELETE FROM files WHERE id = ?").run(record.id);
-        });
-        pruned++;
-        await yieldToEventLoop();
-      }
-      // Moves the pruned pages out of the WAL and empties it, so the deleted text is in no file.
-      if (pruned > 0 && this.db) this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
-    }
-    if (storedRoot !== root && rootExists && this.db && this.begin()) {
-      this.inTransaction(() => this.sql("INSERT INTO meta(key, value) VALUES('root', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(root));
-    }
-  }
-
-  /**
-   * Archives a gap in slices. Each slice is one transaction that first checks the file's record
-   * still equals the one this fill read (another pi may have advanced it), then inserts prompts
-   * and moves the record's offset past the last line it consumed.
-   */
-  private async archiveGap(gap: Gap, record: FileRecord | undefined, extract: PromptExtractor, signal: AbortSignal | undefined, onSlice: ((rows: number) => void) | undefined): Promise<"done" | "busy" | "stopped"> {
-    const { bytes, base } = gap;
-    const spans = userMessageSpans(bytes);
-    const complete = bytes.lastIndexOf(0x0a) + 1;
-    let expected = record;
-    let reset = gap.reset;
-    let finished = false;
-    while (!finished) {
-      if (this.stopped(signal)) return "stopped";
-      if (!this.begin()) return "busy";
-      const outcome = this.inTransaction((): number | "raced" => {
-        const current = this.record(gap.path);
-        if (!sameRecord(current, expected)) return "raced";
-        let id = current?.id;
-        if (reset && id !== undefined) {
-          this.sql("DELETE FROM prompts WHERE rowid IN (SELECT id FROM rows WHERE file = ?)").run(id);
-          this.sql("DELETE FROM rows WHERE file = ?").run(id);
-        }
-        if (id === undefined) {
-          id = Number(this.sql("INSERT INTO files(path, ino, size, mtime, offset, head_len, head, written_at) VALUES(?, 0, 0, 0, 0, 0, '', 0)").run(gap.path).lastInsertRowid);
-        }
-        const started = performance.now();
-        let rows = 0;
-        let size = 0;
-        let offset = base;
-        for (;;) {
-          const next = spans.next();
-          if (next.done || next.value.end >= bytes.length) {
-            // The end, or an unterminated last line that may still grow: archived once it is complete.
-            offset = base + complete;
-            finished = true;
-            break;
-          }
-          const span = next.value;
-          let prompt: { text: string; timestamp: number } | undefined;
-          try {
-            prompt = extract(JSON.parse(bytes.toString("utf8", span.start, span.end)));
-          } catch {
-            prompt = undefined;
-          }
-          if (prompt) {
-            const row = Number(this.sql("INSERT INTO rows(file, ts) VALUES(?, ?)").run(id, prompt.timestamp).lastInsertRowid);
-            this.sql("INSERT INTO prompts(rowid, text) VALUES(?, ?)").run(row, prompt.text);
-            rows++;
-            size += span.end - span.start;
-          }
-          offset = base + span.end + 1;
-          if (rows >= SLICE_MAX_ROWS || size >= SLICE_MAX_BYTES || performance.now() - started >= SLICE_BUDGET_MS) break;
-        }
-        this.sql("UPDATE files SET ino = ?, size = ?, mtime = ?, offset = ?, head_len = ?, head = ?, written_at = ? WHERE id = ?").run(
-          gap.ino,
-          base + bytes.length,
-          gap.mtime,
-          offset,
-          gap.headLen,
-          gap.head,
-          Date.now(),
-          id,
-        );
-        expected = this.record(gap.path);
-        reset = false;
-        return rows;
-      });
-      // Another process advanced this file's record since it was read: it is that process's to finish.
-      if (outcome === "raced") return "done";
-      onSlice?.(outcome);
-      if (!finished) await yieldToEventLoop();
-    }
-    return "done";
   }
 }
-

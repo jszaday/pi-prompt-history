@@ -13,7 +13,10 @@ export interface ArchiveSetting {
   path: string;
   /** Off: nothing is created, and an archive already on disk is left alone with one notice per store. */
   enabled: boolean;
-  /** Receives the opened archive (undefined when it could not be opened), once, unless the store was disposed first. */
+  /**
+   * Receives the archive once, unless the store was disposed first: after its first fill has started
+   * (so `settled()` covers it), or undefined when it could not be opened.
+   */
   onOpen?: (archive: PromptArchive | undefined) => void;
 }
 
@@ -41,13 +44,13 @@ export function buildStore(sessionDir: string, onProblem: (message: string) => v
         ? async () => {
             const opened = await openArchive(archive.path, { onProblem: say });
             if (signal.aborted) {
-              opened?.close();
+              void opened?.close();
               return undefined;
             }
-            archive.onOpen?.(opened);
+            if (!opened) archive.onOpen?.(undefined);
             return opened;
           }
         : undefined;
-    await loadSessionPrompts(sessionDir, store, extractUserPrompt, { signal, cache, archive: open });
+    await loadSessionPrompts(sessionDir, store, extractUserPrompt, { signal, cache, archive: open, onArchiveFill: archive?.onOpen });
   }, { onProblem });
 }

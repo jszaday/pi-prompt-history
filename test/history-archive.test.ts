@@ -53,10 +53,10 @@ async function opened(path: string, problems: string[] = []): Promise<PromptArch
 }
 
 async function fill(archive: PromptArchive, dir: string, options: { signal?: AbortSignal; walkComplete?: boolean; onSlice?: (rows: number) => void } = {}): Promise<void> {
-  await archive.fill(dir, await collectSessionFiles(dir), extractUserPrompt, options);
+  await archive.fill(dir, await collectSessionFiles(dir), options);
 }
 
-const all = (archive: PromptArchive, query: string) => archive.search(query, Number.MAX_SAFE_INTEGER, () => false).map((h) => h.text);
+const all = (archive: PromptArchive, query: string) => archive.search(query, Number.MAX_SAFE_INTEGER, () => false, undefined, Infinity).map((h) => h.text);
 
 /** What a full substring scan finds: distinct texts containing the query, case-insensitively. */
 const scan = (texts: string[], query: string) => [...new Set(texts.filter((t) => t.toLowerCase().includes(query.toLowerCase())))].sort();
@@ -149,16 +149,18 @@ test("across the capped/archive boundary no prompt is listed twice and none is m
   lines.unshift(rec("boundary prompt " + (total - 1), 0));
   session(dir, "a", lines.slice(0, 5000));
   session(dir, "b", lines.slice(5000));
-  let archive: PromptArchive | undefined;
-  const store = buildStore(dir, () => {}, undefined, { path: db, enabled: true, onOpen: (a) => (archive = a) });
+  let onOpen!: (a: PromptArchive | undefined) => void;
+  const opening = new Promise<PromptArchive | undefined>((resolve) => (onOpen = resolve));
+  const store = buildStore(dir, () => {}, undefined, { path: db, enabled: true, onOpen });
   await store.load();
+  const archive = await opening;
   assert.ok(archive);
   try {
     await archive.settled();
     const known = new Set(store.searchEntriesDescending().map((e) => dedupeKey(e.text)));
     const capped = store.searchEntriesDescending().filter((e) => e.text.includes("boundary")).map((e) => e.text);
     const oldest = store.entriesDescending().at(-1)!.timestamp;
-    const hits = archive.search("boundary", Number.MAX_SAFE_INTEGER, (t) => known.has(dedupeKey(t)), oldest).map((h) => h.text);
+    const hits = archive.search("boundary", Number.MAX_SAFE_INTEGER, (t) => known.has(dedupeKey(t)), oldest, Infinity).map((h) => h.text);
     assert.equal(capped.length, MAX_HISTORY);
     const listed = [...capped, ...hits];
     assert.equal(new Set(listed).size, listed.length, "no text listed twice");
@@ -247,7 +249,7 @@ test("turning the setting off keeps the archive, stops using it, and says so onc
   session(dir, "a", [rec("kept prompt", 1)]);
   const first = await opened(db);
   await fill(first, dir);
-  first.close();
+  await first.close();
   assert.equal(archiveOffNotice(join(dir, "nothing-here.sqlite")), undefined, "no notice without a file");
   const before = readFileSync(db);
   session(dir, "b", [rec("after turning off", 2)]);
@@ -272,9 +274,11 @@ test("an archive enabled after a warm offset cache archives every prompt", async
   assert.ok(existsSync(cache));
   const again = buildStore(dir, () => {}, cache);
   await again.load();
-  let archive: PromptArchive | undefined;
-  const store = buildStore(dir, () => {}, cache, { path: db, enabled: true, onOpen: (a) => (archive = a) });
+  let onOpen!: (a: PromptArchive | undefined) => void;
+  const opening = new Promise<PromptArchive | undefined>((resolve) => (onOpen = resolve));
+  const store = buildStore(dir, () => {}, cache, { path: db, enabled: true, onOpen });
   await store.load();
+  const archive = await opening;
   assert.ok(archive);
   try {
     await archive.settled();
@@ -291,14 +295,14 @@ test("a missing or different sessions root, or an incomplete walk, never prunes"
   try {
     await fill(archive, dir);
     unlinkSync(a);
-    await archive.fill(dir, [], extractUserPrompt, { walkComplete: false });
+    await archive.fill(dir, [], { walkComplete: false });
     assert.deepEqual(all(archive, "survive"), ["must survive"], "an incomplete walk");
     const other = join(dir, "..", "elsewhere");
     mkdirSync(other);
     await fill(archive, other);
     assert.deepEqual(all(archive, "survive"), ["must survive"], "a different root");
     rmSync(dir, { recursive: true });
-    await archive.fill(dir, [], extractUserPrompt);
+    await archive.fill(dir, []);
     assert.deepEqual(all(archive, "survive"), ["must survive"], "a missing root");
   } finally {
     archive.close();
@@ -320,7 +324,7 @@ test("pruning a deleted session removes its text from the database, -wal and -sh
     assert.deepEqual(all(archive, unique), []);
     for (const f of archiveFiles(db)) if (existsSync(f)) assert.equal(readFileSync(f).includes(unique), false, f);
   } finally {
-    archive.close();
+    await archive.close();
   }
   for (const f of archiveFiles(db)) if (existsSync(f)) assert.equal(readFileSync(f).includes(unique), false, f + " after close");
 });

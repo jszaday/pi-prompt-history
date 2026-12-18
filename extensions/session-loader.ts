@@ -53,6 +53,8 @@ export interface LoadOptions {
    * never does; it stops with the load's signal.
    */
   archive?: () => Promise<PromptArchive | undefined>;
+  /** Receives the opened archive once its fill has been started, so `settled()` covers that fill. */
+  onArchiveFill?: (archive: PromptArchive) => void;
 }
 
 /** A path that is gone (a deleted session, a dangling symlink) is not a failure. */
@@ -448,7 +450,9 @@ export async function loadSessionPrompts(
   }
   if (archive) {
     void archive.then((opened) => {
-      if (opened && !signal?.aborted) void opened.fill(sessionDir, files, extractUserPrompt, { signal, walkComplete });
+      if (!opened || signal?.aborted) return;
+      void opened.fill(sessionDir, files, { signal, walkComplete });
+      options.onArchiveFill?.(opened);
     });
   }
 }
