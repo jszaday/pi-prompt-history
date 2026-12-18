@@ -100,7 +100,7 @@ export async function openArchive(path: string, options: OpenOptions = {}): Prom
   try {
     // No inherited flags: the parent's (such as --input-type, or a loader) can stop the worker from starting,
     // and the worker needs none, since Node 22.19 strips types by default.
-    worker = new Worker(new URL("./archive-worker.ts", import.meta.url), { workerData: { path }, execArgv: [] });
+    worker = new Worker(new URL("./archive-worker-entry.mjs", import.meta.url), { workerData: { path }, execArgv: [] });
   } catch (error) {
     say("prompt-history: cannot start the search archive's worker (" + causeOf(error) + "). Search covers the newest prompts only; unset " + ARCHIVE_ENV + " to stop trying.");
     return undefined;
