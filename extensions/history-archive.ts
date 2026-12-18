@@ -131,11 +131,17 @@ export async function openArchive(path: string, options: OpenOptions = {}): Prom
     void worker.terminate();
     return undefined;
   }
+  let db: DatabaseSync | undefined;
   try {
-    const db = new sqlite.DatabaseSync(path);
+    db = new sqlite.DatabaseSync(path);
     db.exec("PRAGMA busy_timeout = 0");
     return new PromptArchive(db, worker, path, say);
   } catch (error) {
+    try {
+      db?.close();
+    } catch {
+      // Already closed.
+    }
     worker.postMessage({ type: "close" } satisfies ToWorker);
     say("prompt-history: cannot read the search archive at " + path + " (" + causeOf(error) + "). Search covers the newest prompts only; delete the archive's files to rebuild it, or unset " + ARCHIVE_ENV + ".");
     return undefined;

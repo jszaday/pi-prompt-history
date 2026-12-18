@@ -166,7 +166,7 @@ test("across the capped/archive boundary no prompt is listed twice and none is m
     assert.equal(new Set(listed).size, listed.length, "no text listed twice");
     assert.deepEqual([...listed].sort(), [...texts].sort(), "the union is everything");
     assert.equal(hits.length, total - MAX_HISTORY);
-    const limited = archive.search("boundary", 7, (t) => known.has(dedupeKey(t)), oldest);
+    const limited = archive.search("boundary", 7, (t) => known.has(dedupeKey(t)), oldest, Infinity);
     assert.equal(limited.length, 7, "the limit bounds the result");
   } finally {
     archive.close();
