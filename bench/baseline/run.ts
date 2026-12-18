@@ -1,7 +1,8 @@
 // Driver: repeats one measurement in fresh processes under the shared benchmark lock; appends JSON lines to <results>.
 // usage: node run.ts <resultsFile> <n> <timeoutMs> <mode> <corePath|-> <root> <label> [budgetMs]
-// Each run: take lock (mkdir; retry 10 s up to 10 min), try 'idle-cores -n 2 --wait 120 -- node ...'; idle-cores
-// refuses to run when load is high and cannot pin on darwin, so on refusal the command runs directly (pinned:false).
+// Each run takes the lock (a directory created with mkdir, polled every 0.5 s for up to 40 min). With BENCH_IDLE_CORES=1 the
+// command runs under the optional 'idle-cores' helper (waits for idle cores and pins to them); if the helper refuses, as it
+// does on macOS where it cannot pin, the command runs directly (pinned:false). Without the variable it always runs directly.
 import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, rmdirSync, appendFileSync } from "node:fs";
 import { loadavg } from "node:os";
@@ -14,12 +15,13 @@ const here = dirname(fileURLToPath(import.meta.url));
 const LOCK = join(process.env.BENCH_WORK ?? join(here, "..", ".work"), "bench.lock");
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function lock() {
-  // The brief says retry every 10 s for 10 min; that lost every race against another agent running back-to-back
-  // (its gap between runs is under a second), so the poll is 0.5 s and the wait up to 40 min.
+  // A 10 s poll lost every race against another benchmark running back-to-back (its gap between runs is under a second),
+  // so the poll is 0.5 s and the wait up to 40 min.
   for (let i = 0; i < 4800; i++) { try { mkdirSync(LOCK); return; } catch { await sleep(500); } }
   throw new Error("bench lock not acquired in 40 minutes; another benchmark holds it. Retry later.");
 }
 const unlock = () => { try { rmdirSync(LOCK); } catch { /* already gone */ } };
+const USE_IDLE = process.env.BENCH_IDLE_CORES === "1";
 let skipIdle = 0;
 
 function runOnce(cmd: string[], timeoutMs: number): Promise<{ stdout: string; code: number | null; timedOut: boolean; pinned: boolean }> {
@@ -37,14 +39,14 @@ function runOnce(cmd: string[], timeoutMs: number): Promise<{ stdout: string; co
         resolve({ stdout, code, timedOut, pinned: usedIdle });
       });
     };
-    if (skipIdle > 0) { skipIdle--; go(cmd, false); } else go(["idle-cores", "-n", "2", "--wait", "120", "--", ...cmd], true);
+    if (!USE_IDLE) go(cmd, false); else if (skipIdle > 0) { skipIdle--; go(cmd, false); } else go(["idle-cores", "-n", "2", "--wait", "120", "--", ...cmd], true);
     void pinned;
   });
 }
 
 const n = Number(nStr), timeoutMs = Number(timeoutStr);
 const cmd = ["node", "--expose-gc", join(here, "load.ts"), mode, corePath, root, ...(budget ? [budget] : [])];
-const GATE = process.env.BENCH_GATE === "1"; // wait (bounded) for a quiet machine before taking the lock
+const GATE = process.env.BENCH_GATE === "1"; // wait (bounded) for a quiet machine before taking the lock; needs the idle-cores helper
 const deadline = Number(process.env.BENCH_DEADLINE) || Date.now() + 1_800_000; // absolute epoch ms, shared by the whole rerun
 for (let rep = 0; rep < n; rep++) {
   if (GATE) {

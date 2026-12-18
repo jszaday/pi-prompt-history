@@ -7,7 +7,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 S=${BENCH_WORK:-$HERE/../.work}
 SC=$S/baseline
 export BENCH_WORK=$S
-REAL=${PELEGATE_REAL_SESSIONS:-$HOME/.pi/agent/sessions}
+REAL=${REAL_SESSIONS:-$HOME/.pi/agent/sessions}   # the real corpus used by the "local" scale
 scale=${1:?local|8g}
 if [ "$scale" = local ]; then N=10; TO=180000; CORPORA="real:$REAL synth1x:$S/synth-8g/1x"; elif [ "$scale" = 1x ]; then N=10; TO=180000; CORPORA="synth1x:$S/synth-8g/1x"; scale=local1x; else N=3; TO=1200000; CORPORA="synth8g:$S/synth-8g/8g"; fi
 OUT=$SC/results/$scale.jsonl
