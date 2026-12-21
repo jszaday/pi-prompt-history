@@ -355,19 +355,20 @@ export class HistorySearchComponent implements Focusable {
     const listMax = Math.max(1, rows - 5);
 
     const lines: string[] = [];
-    const pad = (s: string) => s + " ".repeat(Math.max(0, innerW - visibleWidth(s)));
+    // Clip as well as pad: a row wider than the box would push the right border out.
+    const pad = (s: string) => {
+      const fitted = truncateToWidth(s, innerW, "…");
+      return fitted + " ".repeat(Math.max(0, innerW - visibleWidth(fitted)));
+    };
     const row = (content: string) => th.fg("border", "│") + pad(content) + th.fg("border", "│");
 
     lines.push(th.fg("border", "╭" + "─".repeat(innerW) + "╮"));
 
     const directionTag = this.direction === "reverse" ? "reverse" : "forward";
+    const queryPrefix = " " + th.fg("dim", `(${directionTag})`) + " " + th.fg("accent", ">") + " ";
     const queryLine =
-      " " +
-      th.fg("dim", `(${directionTag})`) +
-      " " +
-      th.fg("accent", ">") +
-      " " +
-      this.renderQuery() +
+      queryPrefix +
+      this.renderQuery(innerW - visibleWidth(queryPrefix)) +
       (this.store.loading ? " " + th.fg("dim", "· loading history…") : "") +
       (this.archiveLister.searching
         ? " " + th.fg("dim", "· searching archive…")
@@ -412,13 +413,29 @@ export class HistorySearchComponent implements Focusable {
     return lines;
   }
 
-  private renderQuery(): string {
-    const before = this.query.slice(0, this.cursor);
-    const end = graphemeAfter(this.query, this.cursor);
-    const at = end > this.cursor ? this.query.slice(this.cursor, end) : " ";
-    const after = this.query.slice(end);
+  /** The query with the cursor cell, scrolled with "…" marks so the cursor stays inside `budget` columns. */
+  private renderQuery(budget: number): string {
     const marker = this.focused ? CURSOR_MARKER : "";
-    return `${before}${marker}\x1b[7m${at}\x1b[27m${after}`;
+    const cells = [...graphemes.segment(this.query)].map((g) => ({ at: g.index, text: g.segment, width: visibleWidth(g.segment) }));
+    const cursorCell = cells.findIndex((c) => c.at >= this.cursor);
+    const atEnd = cursorCell < 0;
+    const cur = atEnd ? cells.length : cursorCell;
+    const curWidth = atEnd ? 1 : Math.max(1, cells[cur]!.width);
+    const room = Math.max(curWidth, budget);
+    const cursorText = atEnd ? " " : cells[cur]!.text;
+    const reverse = (t: string) => `${marker}\x1b[7m${t}\x1b[27m`;
+
+    // Scroll left until the cursor cell fits (with a mark for the hidden start).
+    let start = 0;
+    const used = (from: number) => cells.slice(from, cur).reduce((w, c) => w + c.width, 0) + curWidth + (from > 0 ? 1 : 0);
+    while (start < cur && used(start) > room) start++;
+    // Fill to the right with what still fits (keeping a column for the mark of a hidden end).
+    let end = cur + 1;
+    let width = used(start);
+    while (end < cells.length && width + cells[end]!.width + (end + 1 < cells.length ? 1 : 0) <= room) width += cells[end++]!.width;
+    const hiddenEnd = end < cells.length;
+    const text = (from: number, to: number) => cells.slice(from, to).map((c) => c.text).join("");
+    return (start > 0 ? "…" : "") + text(start, cur) + reverse(cursorText) + text(cur + 1, end) + (hiddenEnd ? "…" : "");
   }
 
   invalidate(): void {}

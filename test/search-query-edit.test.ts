@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import { PromptHistoryStore } from "../extensions/history-store.ts";
 import { HistorySearchComponent } from "../extensions/prompt-history.ts";
 
-// Editing the search query: whole graphemes per key.
+// Editing and drawing the search query: whole graphemes per key, and a query wider than the overlay.
 
 const theme = { fg: (_color: string, text: string) => text, bg: (_color: string, text: string) => text };
 const FAMILY = "👨‍👩‍👧"; // one grapheme: three emoji joined by zero-width joiners
@@ -49,4 +50,23 @@ test("Left and Right move over a whole emoji", async () => {
   assert.ok(queryRow().includes(`ax${FAMILY}b`), queryRow());
   send(RIGHT, RIGHT, "y"); // over x? no: cursor is after x; Right over the family, Right over b
   assert.ok(queryRow().includes(`ax${FAMILY}by`), queryRow());
+});
+
+test("a query wider than the overlay is cut to the row and keeps the cursor in view", async () => {
+  const { type, send, queryRow, component } = await overlay();
+  type("0123456789".repeat(10) + "END");
+  for (const width of [20, 30, 80]) {
+    for (const line of component.render(width)) assert.ok(visibleWidth(line) <= width, `width ${width}: ${JSON.stringify(line)}`);
+  }
+  assert.ok(queryRow(30).includes("END"), "the end, where the cursor is, shows");
+  assert.ok(queryRow(30).includes("…"), "the hidden start is marked");
+  send("\x01"); // C-a: the cursor moves to the start
+  assert.ok(queryRow(30).includes("> 0123"), "the start shows with the cursor there");
+  assert.ok(queryRow(30).includes("…"), "the hidden end is marked");
+});
+
+test("a query of wide characters never overflows the row", async () => {
+  const { type, component } = await overlay();
+  type(FAMILY.repeat(30) + "漢字".repeat(20));
+  for (const line of component.render(25)) assert.ok(visibleWidth(line) <= 25, JSON.stringify(line));
 });
