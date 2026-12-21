@@ -122,3 +122,14 @@ test("a chunk with a control sequence or control character is not inserted", asy
     assert.ok(!queryRow().includes("a") && !queryRow().includes("paste") && !queryRow().includes("31m"), `${JSON.stringify(chunk)}: ${queryRow()}`);
   }
 });
+
+test("inserting a regional indicator before a flag leaves the cursor on a grapheme boundary", async () => {
+  const { send, queryRow, component } = await overlay();
+  component.focused = true;
+  send(FLAG, "\x01"); // C-a: the cursor is before the flag
+  send("🇦"); // joins 🇸 into the cluster 🇦🇸, leaving 🇪 alone
+  send(BACKSPACE); // after the snap the cursor is after 🇦🇸, so this removes the whole cluster
+  assert.ok(queryRow().includes("🇪") && !queryRow().includes("🇦") && !queryRow().includes("🇸"), `the cluster 🇦🇸 went in one Backspace: ${queryRow()}`);
+  const row = component.render(80)[1]!;
+  assert.ok(row.includes(CURSOR_VIDEO + "🇪"), "the cursor draws on the following cluster 🇪");
+});

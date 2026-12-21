@@ -12,6 +12,7 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Fixed
 
+- In the search overlay, inserting a character that joins the one after it (a regional indicator before a flag) leaves the cursor after the joined cluster, not inside it. Fixes #40.
 - In the search overlay, an emoji or pasted text arriving as one chunk is now inserted into the query whole; it used to be rejected unless it was a single code unit. Chunks with control characters (escape sequences, newlines, tabs) are still ignored. Fixes #33.
 - Pressing Up while history is still loading, then opening search (Ctrl+R/Ctrl+S) and cancelling, no longer replays the Up over your draft. Opening search drops the queued Up/Down presses; the browsing position and draft are kept. Fixes #32.
 - In the search overlay, Backspace, Delete, Left and Right step over a whole emoji (or other multi-code-point character) instead of splitting it.

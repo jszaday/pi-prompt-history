@@ -58,6 +58,15 @@ function graphemeAfter(text: string, index: number): number {
   return text.length;
 }
 
+/** `index` moved forward to the end of the grapheme that contains it, when it falls inside one. */
+function graphemeSnap(text: string, index: number): number {
+  for (const { index: at, segment } of graphemes.segment(text)) {
+    if (at >= index) return index;
+    if (at + segment.length > index) return at + segment.length;
+  }
+  return index;
+}
+
 type SearchDirection = "reverse" | "forward";
 
 /** A listed search result: a store entry, or an archive match (search-only, after the store's matches). */
@@ -263,7 +272,8 @@ export class HistorySearchComponent implements Focusable {
   private insertText(text: string): void {
     if (!text) return;
     this.query = this.query.slice(0, this.cursor) + text + this.query.slice(this.cursor);
-    this.cursor += text.length;
+    // The text can join the grapheme after it (a regional indicator before a flag): end the cursor outside it.
+    this.cursor = graphemeSnap(this.query, this.cursor + text.length);
     this.afterQueryChange();
   }
 
