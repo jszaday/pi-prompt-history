@@ -5,6 +5,7 @@
 
 import { open, readFile as fsReadFile, readdir, realpath, stat } from "node:fs/promises";
 import { join } from "node:path";
+import { performance } from "node:perf_hooks";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import {
   type CacheEntry,
@@ -119,6 +120,9 @@ export async function collectSessionFiles(
   }
   return out;
 }
+
+/** Longest stretch the cached prompts are added to the store without yielding to the event loop. */
+const REPLAY_SLICE_MS = 8;
 
 /** Cache paths already reported as unwritable, so the notice appears once per process. */
 const reportedUnwritable = new Set<string>();
@@ -390,7 +394,16 @@ async function loadWithCache(
   }
   // Replay what a full read would have added, in its order, so ties and duplicates land as they would.
   picked.read.sort((a, b) => a.arrival - b.arrival);
-  for (const line of picked.read) store.add(line.text, line.timestamp);
+  // Adding folds each prompt's case, about 10 ms per 10 million characters, so the 10,000 adds are sliced to keep Up/Down and typing responsive (#29).
+  let sliceStart = performance.now();
+  for (const line of picked.read) {
+    store.add(line.text, line.timestamp);
+    if (performance.now() - sliceStart >= REPLAY_SLICE_MS) {
+      await yieldToEventLoop();
+      if (signal?.aborted) return;
+      sliceStart = performance.now();
+    }
+  }
 
   if (!dirty || (next.size === 0 && !prior)) return;
   try {

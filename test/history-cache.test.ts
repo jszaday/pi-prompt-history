@@ -244,6 +244,34 @@ test("a cache write sweeps stale temporary files of its own name and leaves fres
   assert.equal(existsSync(lookalike), true);
 });
 
+test("the warm replay of cached prompts yields to the event loop instead of adding them in one stretch (#29)", async () => {
+  const { dir, cache } = fixture();
+  // Uppercase text, so every add pays a real toLowerCase: about 60 M characters, several slices' worth on any machine.
+  const big = "Q".repeat(150_000);
+  for (let f = 0; f < 4; f++) session(dir, "f" + f, Array.from({ length: 100 }, (_, i) => rec(big + (f * 100 + i), f * 100 + i + 1)));
+  await run(dir, cache);
+  const turns: number[] = [];
+  const adds: number[] = [];
+  let spinning = true;
+  const spin = () => {
+    if (!spinning) return;
+    turns.push(adds.length);
+    setImmediate(spin);
+  };
+  const store = new PromptHistoryStore((s, signal) => loadSessionPrompts(dir, s, extractUserPrompt, { signal, cache: { path: cache } }));
+  const add = store.add.bind(store);
+  store.add = (text, timestamp) => {
+    add(text, timestamp);
+    adds.push(1);
+  };
+  setImmediate(spin);
+  await store.load();
+  spinning = false;
+  assert.equal(store.entriesDescending().length, 400);
+  const during = turns.filter((n) => n > 0 && n < 400);
+  assert.ok(during.length > 0, "the event loop ran between the first and the last add of the replay");
+});
+
 test("classifyFile: each stat difference maps to the read it needs", () => {
   const entry = { ino: 7, size: 100, mtimeMs: 1_000_000, scannedAt: 10_000_000, offset: 100, headLen: 100, head: "h", lines: [] };
   assert.equal(classifyFile(undefined, { ino: 7, size: 100, mtimeMs: 1_000_000 }), "full");
