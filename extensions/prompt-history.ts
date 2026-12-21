@@ -408,7 +408,7 @@ export class HistorySearchComponent implements Focusable {
   }
 }
 
-class PromptHistoryEditor extends CustomEditor {
+export class PromptHistoryEditor extends CustomEditor {
   onSearch?: (direction: SearchDirection) => void;
 
   // Unique name: the base Editor already has private `historyIndex`/
