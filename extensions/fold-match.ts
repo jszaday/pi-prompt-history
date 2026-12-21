@@ -60,7 +60,17 @@ function scorePositions(textLower: string, positions: number[]): number {
   return score;
 }
 
-function matchQuery(normalizedQuery: string, textLower: string): FoldedMatch {
+/**
+ * The lowest score a contiguous occurrence of `query` can have at the very start of a text, with the word-boundary
+ * reward on its first character. An occurrence at `start` scores at least this plus 0.1 * query.length * start, because
+ * the later-match penalty is the only term that grows with `start` and the first character's reward is the only
+ * term that depends on the text (the others see the query's own characters).
+ */
+function contiguousFloor(query: string): number {
+  return scorePositions(query, Array.from({ length: query.length }, (_, k) => k));
+}
+
+function matchQuery(normalizedQuery: string, floor: number, textLower: string): FoldedMatch {
   if (normalizedQuery.length === 0) {
     return { matches: true, score: 0 };
   }
@@ -80,12 +90,20 @@ function matchQuery(normalizedQuery: string, textLower: string): FoldedMatch {
   }
   let score = scorePositions(textLower, positions);
   // The greedy alignment can scatter the query over an earlier, unrelated part of the text;
-  // also score every contiguous occurrence and keep the best alignment.
-  for (let start = textLower.indexOf(normalizedQuery); start !== -1; start = textLower.indexOf(normalizedQuery, start + 1)) {
+  // also score every contiguous occurrence and keep the best alignment. An occurrence starting past `reach` scores
+  // more than the best so far by the later-match penalty alone, so the search stops there instead of reading the whole
+  // text (the margin of 1 keeps every occurrence that could tie or win, so scores and order are unchanged).
+  const n = normalizedQuery.length;
+  const reach = () => Math.floor((score + 1 - floor) / (0.1 * n));
+  for (let from = 0; from <= reach(); ) {
+    const end = reach() + n;
+    const start = (end >= textLower.length ? textLower : textLower.slice(0, end)).indexOf(normalizedQuery, from);
+    if (start === -1) break;
     for (let k = 0; k < positions.length; k++) {
       positions[k] = start + k;
     }
     score = Math.min(score, scorePositions(textLower, positions));
+    from = start + 1;
   }
   if (normalizedQuery === textLower) {
     score -= 100;
@@ -97,6 +115,8 @@ function matchQuery(normalizedQuery: string, textLower: string): FoldedMatch {
 interface PreparedToken {
   lower: string;
   swapped: string;
+  floor: number;
+  swappedFloor: number;
 }
 
 function prepareToken(token: string): PreparedToken {
@@ -108,13 +128,13 @@ function prepareToken(token: string): PreparedToken {
     : numericAlpha
       ? `${numericAlpha.groups?.letters ?? ""}${numericAlpha.groups?.digits ?? ""}`
       : "";
-  return { lower, swapped };
+  return { lower, swapped, floor: contiguousFloor(lower), swappedFloor: contiguousFloor(swapped) };
 }
 
 function matchPrepared(token: PreparedToken, textLower: string): FoldedMatch {
-  const primary = matchQuery(token.lower, textLower);
+  const primary = matchQuery(token.lower, token.floor, textLower);
   if (primary.matches || !token.swapped) return primary;
-  const swapped = matchQuery(token.swapped, textLower);
+  const swapped = matchQuery(token.swapped, token.swappedFloor, textLower);
   return swapped.matches ? { matches: true, score: swapped.score + 5 } : primary;
 }
 

@@ -103,3 +103,29 @@ test("the parity set discriminates: a changed score weight reorders results, so 
   assert.ok(want.length > 1);
   assert.notDeepEqual(naive.slice(0, want.length), want);
 });
+
+// Long texts, where a contiguous occurrence of the query can sit far from the start, close behind the first, or
+// at a word boundary after one that is not: the cases a bound on how far to look for the best alignment could get wrong.
+test("foldedMatch equals pi-tui's fuzzyMatch on long texts with the query at varied places", () => {
+  const filler = (n: number) => Array.from({ length: n }, () => pick(["lorem", "ipsum", "dolor", "sit", "amet", "x", "qq", "zz-"])).join(" ");
+  const needles = ["needle", "ne", "a", "n-d", "ab12", "x y", "é"];
+  const texts: string[] = [];
+  for (let i = 0; i < 400; i++) {
+    const needle = pick(needles);
+    const parts: string[] = [filler(Math.floor(rand() * 30))];
+    for (let k = Math.floor(rand() * 4); k >= 0; k--) {
+      // Directly after the filler (a boundary), glued to it (none), or a few characters later.
+      parts.push(pick(["", " ", "-", "xx"]) + needle, filler(Math.floor(rand() * 200)));
+    }
+    texts.push(parts.join(" "));
+  }
+  let late = 0;
+  for (const text of texts) {
+    const folded = fold(text);
+    for (const q of ["needle", "ne", "a", "n-d", "ab12", "x y", "é", "nd", "lorem needle", "ipsum", "zz"]) {
+      assert.deepEqual(foldedMatch(q, folded), fuzzyMatch(q, text), `query ${JSON.stringify(q)} on ${JSON.stringify(text.slice(0, 60))}`);
+    }
+    if (folded.lastIndexOf("needle") > 400 && folded.indexOf("needle") !== folded.lastIndexOf("needle")) late++;
+  }
+  assert.ok(late > 20, `the set must put the query late in long texts, saw ${late}`);
+});
