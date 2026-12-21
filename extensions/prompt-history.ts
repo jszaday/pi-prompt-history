@@ -480,11 +480,14 @@ export class PromptHistoryEditor extends CustomEditor {
   }
 
   override handleInput(data: string): void {
+    // Cancelling search restores the draft, so an Up queued before it would replay over it afterwards.
     if (matchesKey(data, "ctrl+r")) {
+      this.promptHistory.clearQueued();
       this.onSearch?.("reverse");
       return;
     }
     if (matchesKey(data, "ctrl+s")) {
+      this.promptHistory.clearQueued();
       this.onSearch?.("forward");
       return;
     }

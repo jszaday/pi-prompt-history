@@ -40,3 +40,31 @@ test("Up while history loads and no typing: the Up is replayed", async () => {
   await loaded();
   assert.equal(editor.getText(), "old prompt");
 });
+
+test("Up while history loads, then open search and cancel: the queued Up is not replayed", async () => {
+  for (const key of ["\x12", "\x13"]) {
+    const { editor, loaded } = gatedEditor(["old prompt"]);
+    editor.setText("draft");
+    let opened = 0;
+    editor.onSearch = () => opened++;
+    editor.handleInput(UP);
+    editor.handleInput(key); // Ctrl+R / Ctrl+S
+    editor.setText("draft"); // what cancelling the overlay does: commit(draft, false)
+    await loaded();
+    assert.equal(opened, 1);
+    assert.equal(editor.getText(), "draft");
+  }
+});
+
+test("opening search keeps browsing position: Up, load, search, cancel, Down returns to the draft", async () => {
+  const { editor, loaded } = gatedEditor(["old prompt"]);
+  editor.setText("draft");
+  editor.onSearch = () => {};
+  editor.handleInput(UP);
+  await loaded();
+  assert.equal(editor.getText(), "old prompt");
+  editor.handleInput("\x12");
+  editor.setText("old prompt");
+  editor.handleInput("\x1b[B");
+  assert.equal(editor.getText(), "draft");
+});
