@@ -3,6 +3,7 @@ import { mock, test } from "node:test";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { MAX_HISTORY, PromptHistoryStore } from "../extensions/history-store.ts";
+import { extractText } from "../extensions/session-prompts.ts";
 
 const texts = (store: PromptHistoryStore) => store.entriesDescending().map((e) => e.text);
 
@@ -395,4 +396,10 @@ test("prompts differing only by newlines are distinct (#5)", async () => {
   assert.equal(store.has("ab"), false);
   store.record("ab");
   assert.deepEqual(store.entriesDescending().map((e) => e.text).sort(), ["a\nb", "ab"]);
+});
+
+test("a replayed multi-block prompt joined as pi joins it matches the stored prompt (#5)", async () => {
+  const store = await loadOps([["ab", 1]]);
+  store.record(extractText([{ type: "text", text: "a" }, { type: "text", text: "b" }]));
+  assert.deepEqual(texts(store), ["ab"]);
 });
