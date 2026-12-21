@@ -32,14 +32,15 @@ test("the store's prompts are looked up in the store; imported prompts are keyed
   const known = new KnownTexts(listed(["beta stored"], imported, calls));
   assert.equal(known.has("beta stored"), true);
   assert.equal(reads.n, 0, "a stored prompt builds no keys");
-  assert.equal(known.has("  Alphaimported "), true, "by dedupe key: trimmed, newlines dropped");
+  assert.equal(known.has("  Alpha\nimported "), true, "by dedupe key: trimmed");
+  assert.equal(known.has("Alphaimported"), false, "newlines are part of the key");
   assert.equal(known.has("gamma"), false);
   assert.equal(reads.n, 1, "one key per imported entry for any number of lookups");
   imported.push(counted("delta imported", reads));
   known.reset();
   assert.equal(known.built, false);
   assert.equal(known.has("delta imported"), true);
-  assert.equal(known.has("Alphaimported"), true);
+  assert.equal(known.has("Alpha\nimported"), true);
   assert.equal(reads.n, 2, "after a reset only the new imported entry is keyed");
   assert.equal(calls.imported, 2);
 });

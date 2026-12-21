@@ -4,7 +4,7 @@
  */
 
 import { fold } from "./fold-match.ts";
-import { isPelegateEnvelope } from "./session-prompts.ts";
+import { isPelegateEnvelope, stripSkillBlock } from "./session-prompts.ts";
 
 export interface HistoryEntry {
   text: string;
@@ -21,7 +21,7 @@ export interface SearchEntry extends HistoryEntry {
 export const MAX_HISTORY = 10_000;
 
 export function dedupeKey(text: string): string {
-  return text.trim().replace(/\n/g, "");
+  return text.trim();
 }
 
 /** Fills the store; it should stop reading when `signal` aborts. */
@@ -176,7 +176,9 @@ export class PromptHistoryStore {
    * queues it, because pi also replays old prompts on resume/fork and the
    * "already stored?" answer is unknown until the files have been read.
    */
-  record(text: string): void {
+  record(raw: string): void {
+    const text = stripSkillBlock(raw);
+    if (!text) return;
     // pi replays agent envelopes through addToHistory on resume/fork/tree; the file scan skips them, so the live path must too.
     if (isPelegateEnvelope(text)) return;
     if (this.loaded) {
@@ -186,10 +188,7 @@ export class PromptHistoryStore {
     }
   }
 
-  /**
-   * Whether the prompt is already stored. Compared without newlines: pi joins a
-   * multi-text-block prompt with "" where extractText joins with "\n".
-   */
+  /** Whether the prompt is already stored, compared trimmed. */
   has(text: string): boolean {
     return this.keys.has(dedupeKey(text));
   }

@@ -3,6 +3,7 @@ import { mock, test } from "node:test";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { MAX_HISTORY, PromptHistoryStore } from "../extensions/history-store.ts";
+import { extractText } from "../extensions/session-prompts.ts";
 
 const texts = (store: PromptHistoryStore) => store.entriesDescending().map((e) => e.text);
 
@@ -380,4 +381,25 @@ test("random adds in any order match the order the re-sorting store produced, wi
     const store = await loadOps(ops);
     assert.deepEqual(stored(store), referenceOrder(ops), `count=${count}`);
   }
+});
+
+test("record skips a replayed skill block and keeps only the text typed after it (#1)", async () => {
+  const store = await loadOps([]);
+  store.record('<skill name="review" location="/s/SKILL.md">\nsynthetic body\n</skill>');
+  store.record('<skill name="review" location="/s/SKILL.md">\nsynthetic body\n</skill>\n\nfix it');
+  assert.deepEqual(store.entriesDescending().map((e) => e.text), ["fix it"]);
+});
+
+test("prompts differing only by newlines are distinct (#5)", async () => {
+  const store = await loadOps([]);
+  store.record("a\nb");
+  assert.equal(store.has("ab"), false);
+  store.record("ab");
+  assert.deepEqual(store.entriesDescending().map((e) => e.text).sort(), ["a\nb", "ab"]);
+});
+
+test("a replayed multi-block prompt joined as pi joins it matches the stored prompt (#5)", async () => {
+  const store = await loadOps([["ab", 1]]);
+  store.record(extractText([{ type: "text", text: "a" }, { type: "text", text: "b" }]));
+  assert.deepEqual(texts(store), ["ab"]);
 });

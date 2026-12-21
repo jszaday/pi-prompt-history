@@ -18,6 +18,20 @@ export function isPelegateEnvelope(text: string): boolean {
   return text.trim().startsWith(PELEGATE_ENVELOPE_PREFIX);
 }
 
+/**
+ * The skill block pi wraps around a `/skill:` command before it reaches the model; the
+ * same pattern as pi's own `parseSkillBlock`. Group 1 is what the user typed after it.
+ * A prompt-template expansion carries no marker, so it cannot be told from typed text.
+ */
+const SKILL_BLOCK = /^<skill name="[^"]+" location="[^"]+">\n[\s\S]*?\n<\/skill>(?:\n\n([\s\S]+))?$/;
+
+/** The text typed by the user: the message minus a leading skill block (empty when nothing follows it), trimmed. */
+export function stripSkillBlock(text: string): string {
+  const trimmed = text.trim();
+  const match = SKILL_BLOCK.exec(trimmed);
+  return match ? (match[1] ?? "").trim() : trimmed;
+}
+
 /** Bytes of `"user"`, the one token every user-role entry holds, whatever the JSON spacing or key order. */
 const USER_MARKER = Buffer.from('"user"');
 const NEWLINE = 0x0a;
@@ -68,7 +82,7 @@ export function extractText(content: unknown): string {
           !!block && (block as { type?: string }).type === "text" && typeof (block as { text?: unknown }).text === "string",
       )
       .map((block) => block.text)
-      .join("\n");
+      .join(""); // as pi joins them, so a replayed prompt equals the stored one
   }
   return "";
 }
@@ -76,7 +90,7 @@ export function extractText(content: unknown): string {
 /**
  * The prompt a session entry holds, or undefined when the entry is not a
  * prompt the user typed: not a user message, empty, or a pelegate envelope
- * (an agent's message). `custom_message` entries are not `message` entries and
+ * (an agent's message). A skill block is dropped and only the text after it kept. `custom_message` entries are not `message` entries and
  * are skipped by the type check.
  */
 export function extractUserPrompt(entry: unknown): { text: string; timestamp: number } | undefined {
@@ -84,7 +98,7 @@ export function extractUserPrompt(entry: unknown): { text: string; timestamp: nu
   if (!e || e.type !== "message") return undefined;
   if (!e.message || e.message.role !== "user") return undefined;
 
-  const text = extractText(e.message.content).trim();
+  const text = stripSkillBlock(extractText(e.message.content));
   if (!text) return undefined;
 
   if (isPelegateEnvelope(text)) return undefined;

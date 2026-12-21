@@ -785,3 +785,24 @@ test("the hashed head is capped at 4 KiB however large the file", async () => {
   assert.ok((saved.size as number) > 4096);
   assert.equal(saved.headLen, 4096);
 });
+
+test("a cache built before skill blocks were dropped repairs once, and the file then loads correctly (#1)", async () => {
+  const { dir, cache } = fixture();
+  const skill = '<skill name="review" location="/s/SKILL.md">\nsynthetic body\n</skill>';
+  const a = session(dir, "a", [rec("alpha", 1), rec(skill, 2), rec(skill + "\n\nfix it", 3)]);
+  const legacy = new PromptHistoryStore((s, signal) =>
+    loadSessionPrompts(dir, s, (e) => {
+      const p = extractUserPrompt(e);
+      const m = (e as { message?: { role?: string; content?: string } }).message;
+      return p ?? (m?.role === "user" ? { text: m.content!, timestamp: Date.parse(iso(2)) } : undefined);
+    }, { signal, cache: { path: cache } }),
+  );
+  await legacy.load();
+  assert.equal(legacy.entriesDescending().some((e) => e.text === skill), true, "the legacy cache holds the skill-only line");
+  const warm = await run(dir, cache);
+  assert.deepEqual(warm.texts, ["fix it", "alpha"]);
+  assert.deepEqual(kinds(warm.events, "full").map((e) => e.file), [a], "the stale file is read in full once");
+  const again = await run(dir, cache);
+  assert.deepEqual(again.texts, ["fix it", "alpha"]);
+  assert.equal(kinds(again.events, "full").length, 0, "and the cache was repaired");
+});
