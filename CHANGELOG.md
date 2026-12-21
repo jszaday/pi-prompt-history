@@ -12,6 +12,7 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Fixed
 
+- In the search overlay, an emoji or pasted text arriving as one chunk is now inserted into the query whole; it used to be rejected unless it was a single code unit. Chunks with control characters (escape sequences, newlines, tabs) are still ignored. Fixes #33.
 - Pressing Up while history is still loading, then opening search (Ctrl+R/Ctrl+S) and cancelling, no longer replays the Up over your draft. Opening search drops the queued Up/Down presses; the browsing position and draft are kept. Fixes #32.
 - In the search overlay, Backspace, Delete, Left and Right step over a whole emoji (or other multi-code-point character) instead of splitting it.
 - A search query wider than the overlay now scrolls to keep the cursor in view at reasonable widths (the query row has width − 15 columns for the query, so the cursor, and the "…" marks of a query scrolled on both sides, need a width of about 18 or more), with "…" marking the hidden ends, instead of pushing the right border out; the footer hint no longer overflows by a column at narrow widths.
