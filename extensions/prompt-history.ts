@@ -38,6 +38,26 @@ import { archiveEnabled, defaultArchivePath, type PromptArchive } from "./histor
 import { buildStore } from "./session-history.ts";
 import { claudeHistoryPath, claudeImportEnabled, loadClaudeHistory } from "./claude-history.ts";
 
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+/** Start offset of the grapheme that ends at `index` (code units), so one press removes a whole emoji. */
+function graphemeBefore(text: string, index: number): number {
+  let start = 0;
+  for (const { index: at, segment } of graphemes.segment(text)) {
+    if (at + segment.length >= index) return at;
+    start = at + segment.length;
+  }
+  return start;
+}
+
+/** End offset of the grapheme that starts at or contains `index`. */
+function graphemeAfter(text: string, index: number): number {
+  for (const { index: at, segment } of graphemes.segment(text)) {
+    if (at + segment.length > index) return at + segment.length;
+  }
+  return text.length;
+}
+
 type SearchDirection = "reverse" | "forward";
 
 /** A listed search result: a store entry, or an archive match (search-only, after the store's matches). */
@@ -175,26 +195,27 @@ export class HistorySearchComponent implements Focusable {
       return;
     }
     if (matchesKey(data, "ctrl+b") || matchesKey(data, "left")) {
-      this.cursor = Math.max(0, this.cursor - 1);
+      this.cursor = graphemeBefore(this.query, this.cursor);
       this.requestRender();
       return;
     }
     if (matchesKey(data, "ctrl+f") || matchesKey(data, "right")) {
-      this.cursor = Math.min(this.query.length, this.cursor + 1);
+      this.cursor = graphemeAfter(this.query, this.cursor);
       this.requestRender();
       return;
     }
     if (matchesKey(data, "ctrl+h") || matchesKey(data, "backspace")) {
       if (this.cursor > 0) {
-        this.query = this.query.slice(0, this.cursor - 1) + this.query.slice(this.cursor);
-        this.cursor--;
+        const start = graphemeBefore(this.query, this.cursor);
+        this.query = this.query.slice(0, start) + this.query.slice(this.cursor);
+        this.cursor = start;
         this.afterQueryChange();
       }
       return;
     }
     if (matchesKey(data, "ctrl+d") || matchesKey(data, "delete")) {
       if (this.cursor < this.query.length) {
-        this.query = this.query.slice(0, this.cursor) + this.query.slice(this.cursor + 1);
+        this.query = this.query.slice(0, this.cursor) + this.query.slice(graphemeAfter(this.query, this.cursor));
         this.afterQueryChange();
       }
       return;
@@ -393,8 +414,9 @@ export class HistorySearchComponent implements Focusable {
 
   private renderQuery(): string {
     const before = this.query.slice(0, this.cursor);
-    const at = this.query[this.cursor] ?? " ";
-    const after = this.query.slice(this.cursor + 1);
+    const end = graphemeAfter(this.query, this.cursor);
+    const at = end > this.cursor ? this.query.slice(this.cursor, end) : " ";
+    const after = this.query.slice(end);
     const marker = this.focused ? CURSOR_MARKER : "";
     return `${before}${marker}\x1b[7m${at}\x1b[27m${after}`;
   }
