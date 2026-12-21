@@ -2,7 +2,8 @@
 // usage: node bench/stall.ts <sessionsRoot> <cachePath>
 // Run once to build the cache (cold), then repeat for warm reloads. The monitor runs until 50 ms after the load
 // resolves, so the end-of-load burst is seen. `burstMs` is the span from the first to the last store.add of the
-// replay (a lower bound on the longest synchronous stretch when the adds are contiguous).
+// replay (a lower bound on the longest synchronous stretch when the adds are contiguous). `stallMs` has the 1 ms
+// resolution of the event-loop delay monitor, so read it to within about a millisecond.
 import { performance, monitorEventLoopDelay } from "node:perf_hooks";
 import { buildStore } from "../extensions/session-history.ts";
 

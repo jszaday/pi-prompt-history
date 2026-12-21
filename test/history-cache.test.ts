@@ -204,26 +204,46 @@ test("negative control: the same edit to an old file is trusted, so only the rac
 
 test("racy window is anchored at the file's own scan time, not at the cache write (#26)", async () => {
   const { dir, cache } = fixture();
-  // Modified 10 s ago and scanned a moment later; the cache itself was written much later (a long load), within 2 s of the mtime.
+  // a was modified 10 s ago. The cache write came 5 s after a's mtime (a long load), so a write-time anchor
+  // would trust a, yet a was scanned 0.5 s after its last modification, inside the same timestamp tick.
   const a = session(dir, "a", [rec("alpha", 1)]);
   const b = session(dir, "b", [rec("beta", 2)]);
   const stamp = Math.floor(Date.now() / 1000) - 10;
   utimesSync(a, stamp, stamp);
+  utimesSync(b, stamp, stamp);
   await run(dir, cache);
   const json = loadJson(cache);
-  json.writtenAt = stamp * 1000 + 500;
-  for (const entry of Object.values(json.files)) entry.scannedAt = Date.now() - 5000;
+  json.writtenAt = stamp * 1000 + 5000;
+  json.files[a]!.scannedAt = stamp * 1000 + 500;
+  json.files[b]!.scannedAt = stamp * 1000 + 4000;
   saveJson(cache, json);
   const warm = await run(dir, cache);
   assert.deepEqual(warm.texts, ["beta", "alpha"]);
-  assert.equal(kinds(warm.events, "full").length, 0, "an entry scanned 4 s after its mtime is trusted whatever the cache write time says");
-  // Negative control: a file whose mtime is within the window of its own scan time is still read again.
-  const json2 = loadJson(cache);
-  json2.files[a]!.scannedAt = stamp * 1000 + 500;
-  saveJson(cache, json2);
-  const racy = await run(dir, cache);
-  assert.deepEqual(kinds(racy.events, "full").map((e) => e.file), [a], "only the file scanned inside its own tick is read whole");
-  assert.ok(b);
+  assert.deepEqual(kinds(warm.events, "full").map((e) => e.file), [a], "only the file scanned inside its own tick is read whole; b, scanned 4 s after its mtime, is trusted");
+});
+
+test("an entry's scannedAt is taken before its file is stat-ed (#26)", async (t) => {
+  const { dir, cache } = fixture();
+  const a = session(dir, "a", [rec("alpha", 1)]);
+  let clock = 5_000_000_000_000;
+  t.mock.method(Date, "now", () => clock);
+  let statted = 0;
+  const store = new PromptHistoryStore((s, signal) =>
+    loadSessionPrompts(dir, s, extractUserPrompt, {
+      signal,
+      cache: { path: cache },
+      // The stat takes 10 s of (fake) time: an anchor read after it would be later than the stat it must guard.
+      stat: async (file) => {
+        clock += 10_000;
+        statted = clock;
+        return statSync(file);
+      },
+    }),
+  );
+  await store.load();
+  assert.ok(statted > 0, "the injected stat was used");
+  const saved = await readCache(cache, dir);
+  assert.equal(saved!.files.get(a)!.scannedAt, statted - 10_000, "scannedAt is the time before the stat began");
 });
 
 test("a cache write sweeps stale temporary files of its own name and leaves fresh and foreign ones (#26)", async () => {
@@ -270,6 +290,27 @@ test("the warm replay of cached prompts yields to the event loop instead of addi
   assert.equal(store.entriesDescending().length, 400);
   const during = turns.filter((n) => n > 0 && n < 400);
   assert.ok(during.length > 0, "the event loop ran between the first and the last add of the replay");
+});
+
+test("an abort during the replay still saves the cache a cold build made (#29)", async () => {
+  const { dir, cache } = fixture();
+  const big = "Q".repeat(150_000);
+  for (let f = 0; f < 4; f++) session(dir, "f" + f, Array.from({ length: 100 }, (_, i) => rec(big + (f * 100 + i), f * 100 + i + 1)));
+  const controller = new AbortController();
+  const store = new PromptHistoryStore((s) => loadSessionPrompts(dir, s, extractUserPrompt, { signal: controller.signal, cache: { path: cache } }));
+  const add = store.add.bind(store);
+  let adds = 0;
+  store.add = (text, timestamp) => {
+    add(text, timestamp);
+    if (++adds === 1) controller.abort();
+  };
+  await store.load();
+  assert.ok(adds < 400, "the replay was cut short");
+  const saved = await readCache(cache, dir);
+  assert.equal(saved?.files.size, 4, "every scanned file is in the saved cache");
+  const warm = await run(dir, cache);
+  assert.equal(kinds(warm.events, "full").length, 0, "the next start reads no file whole");
+  assert.equal(warm.texts.length, 400);
 });
 
 test("classifyFile: each stat difference maps to the read it needs", () => {

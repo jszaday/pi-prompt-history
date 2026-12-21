@@ -9,6 +9,7 @@ import { performance } from "node:perf_hooks";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import {
   type CacheEntry,
+  type FileStat,
   type CachedLine,
   classifyFile,
   HEAD_BYTES,
@@ -44,6 +45,8 @@ export interface LoadOptions {
   signal?: AbortSignal;
   /** Replaces the file reader (tests). */
   readFile?: ReadSessionFile;
+  /** Replaces the stat of a session file in the cache path (tests). */
+  stat?: (file: string) => Promise<FileStat>;
   /** Turns the offset-only cache on. Without it the loader reads every file, as before the cache. */
   cache?: CacheOptions;
   /** Observes each read of a session file (tests and measurements). */
@@ -194,7 +197,7 @@ async function loadWithCache(
   store: PromptHistoryStore,
   extractUserPrompt: PromptExtractor,
   cache: CacheOptions,
-  { signal, readFile = defaultReadFile, onRead }: LoadOptions,
+  { signal, readFile = defaultReadFile, onRead, stat: statFile = stat }: LoadOptions,
 ): Promise<void> {
   const prior = await readCache(cache.path, sessionDir);
   const salt = prior?.salt ?? newSalt();
@@ -254,7 +257,7 @@ async function loadWithCache(
     try {
       // Taken before the stat so the racy window never starts later than the stat it guards.
       const scannedAt = Date.now();
-      const st = { ...(await stat(file)), scannedAt };
+      const st = { ...(await statFile(file)), scannedAt };
       const before = prior?.files.get(file);
       const change = classifyFile(before, st);
       let refreshed: Refreshed | undefined;
@@ -289,7 +292,7 @@ async function loadWithCache(
     }
     rescanned.add(file);
     try {
-      const refreshed = await readWhole(file, { ...(await stat(file)), scannedAt });
+      const refreshed = await readWhole(file, { ...(await statFile(file)), scannedAt });
       next.set(file, refreshed.entry);
       if (refreshed.partial) partials.set(file, refreshed.partial);
       else partials.delete(file);
@@ -394,13 +397,14 @@ async function loadWithCache(
   }
   // Replay what a full read would have added, in its order, so ties and duplicates land as they would.
   picked.read.sort((a, b) => a.arrival - b.arrival);
-  // Adding folds each prompt's case, about 10 ms per 10 million characters, so the 10,000 adds are sliced to keep Up/Down and typing responsive (#29).
+  // Adding folds each prompt's case, about 5 ms per 10 million characters, so the 10,000 adds are sliced to keep Up/Down and typing responsive (#29).
   let sliceStart = performance.now();
   for (const line of picked.read) {
     store.add(line.text, line.timestamp);
     if (performance.now() - sliceStart >= REPLAY_SLICE_MS) {
       await yieldToEventLoop();
-      if (signal?.aborted) return;
+      // An abort here only cuts the in-memory replay short: every file has been scanned, so the cache is complete and still worth saving (a cold build is minutes of work).
+      if (signal?.aborted) break;
       sliceStart = performance.now();
     }
   }
