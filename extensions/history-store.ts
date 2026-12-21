@@ -4,7 +4,7 @@
  */
 
 import { fold } from "./fold-match.ts";
-import { isPelegateEnvelope } from "./session-prompts.ts";
+import { isPelegateEnvelope, stripSkillBlock } from "./session-prompts.ts";
 
 export interface HistoryEntry {
   text: string;
@@ -176,7 +176,9 @@ export class PromptHistoryStore {
    * queues it, because pi also replays old prompts on resume/fork and the
    * "already stored?" answer is unknown until the files have been read.
    */
-  record(text: string): void {
+  record(raw: string): void {
+    const text = stripSkillBlock(raw);
+    if (!text) return;
     // pi replays agent envelopes through addToHistory on resume/fork/tree; the file scan skips them, so the live path must too.
     if (isPelegateEnvelope(text)) return;
     if (this.loaded) {

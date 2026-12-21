@@ -52,6 +52,18 @@ test("isPelegateEnvelope matches envelopes, padded or not, and nothing else", ()
   assert.equal(isPelegateEnvelope(""), false);
 });
 
+const skillBlock = (rest: string) => `<skill name="review" location="/s/review/SKILL.md">\nReferences are relative to /s/review.\n\nsynthetic skill body\n</skill>${rest}`;
+
+test("a skill block is not a prompt; only the text typed after it is kept (#1)", () => {
+  assert.equal(extractUserPrompt(msg(skillBlock(""), "skill-only")), undefined);
+  assert.equal(extractUserPrompt(msg(skillBlock("\n\nfix the flaky test"), "skill-args"))?.text, "fix the flaky test");
+});
+
+test("a prompt that merely mentions a skill tag is kept whole (#1)", () => {
+  const text = 'why does <skill name="x" location="y"> break parsing';
+  assert.equal(extractUserPrompt(msg(text, "mention"))?.text, text);
+});
+
 test("text blocks join with no separator, as pi joins them, so a replay matches (#5)", () => {
   const entry = { type: "message", id: "m", timestamp: "2026-01-01T00:00:00.000Z", message: { role: "user", content: [{ type: "text", text: "a" }, { type: "text", text: "b" }] } };
   assert.equal(extractUserPrompt(entry)?.text, "ab");
