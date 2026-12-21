@@ -897,23 +897,26 @@ test("the hashed head is capped at 4 KiB however large the file", async () => {
   assert.equal(saved.headLen, 4096);
 });
 
-test("a cache built before skill blocks were dropped repairs once, and the file then loads correctly (#1)", async () => {
+test("a cache built when a skill block read as its args alone is rebuilt once, and then recalls the command (#38)", async () => {
   const { dir, cache } = fixture();
   const skill = '<skill name="review" location="/s/SKILL.md">\nsynthetic body\n</skill>';
   const a = session(dir, "a", [rec("alpha", 1), rec(skill, 2), rec(skill + "\n\nfix it", 3)]);
+  // The extractor of CACHE_VERSION 3: a skill-only message is no prompt and the text after a block is the prompt.
   const legacy = new PromptHistoryStore((s, signal) =>
     loadSessionPrompts(dir, s, (e) => {
-      const p = extractUserPrompt(e);
-      const m = (e as { message?: { role?: string; content?: string } }).message;
-      return p ?? (m?.role === "user" ? { text: m.content!, timestamp: Date.parse(iso(2)) } : undefined);
+      const m = (e as { message?: { content?: string }; timestamp: string }).message!;
+      const args = /^<skill [^>]*>\n[\s\S]*?\n<\/skill>(?:\n\n([\s\S]+))?$/.exec(m.content!);
+      const text = args ? args[1] : m.content;
+      return text ? { text, timestamp: Date.parse((e as { timestamp: string }).timestamp) } : undefined;
     }, { signal, cache: { path: cache } }),
   );
   await legacy.load();
-  assert.equal(legacy.entriesDescending().some((e) => e.text === skill), true, "the legacy cache holds the skill-only line");
+  assert.deepEqual(legacy.entriesDescending().map((e) => e.text), ["fix it", "alpha"], "the old cache lacks the skill-only line");
+  writeFileSync(cache, readFileSync(cache, "utf8").replace(`"version":${CACHE_VERSION}`, '"version":3'));
   const warm = await run(dir, cache);
-  assert.deepEqual(warm.texts, ["fix it", "alpha"]);
+  assert.deepEqual(warm.texts, ["/skill:review fix it", "/skill:review", "alpha"]);
   assert.deepEqual(kinds(warm.events, "full").map((e) => e.file), [a], "the stale file is read in full once");
   const again = await run(dir, cache);
-  assert.deepEqual(again.texts, ["fix it", "alpha"]);
-  assert.equal(kinds(again.events, "full").length, 0, "and the cache was repaired");
+  assert.deepEqual(again.texts, ["/skill:review fix it", "/skill:review", "alpha"]);
+  assert.equal(kinds(again.events, "full").length, 0, "and the cache was rebuilt");
 });

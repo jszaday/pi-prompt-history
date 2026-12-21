@@ -54,9 +54,10 @@ test("isPelegateEnvelope matches envelopes, padded or not, and nothing else", ()
 
 const skillBlock = (rest: string) => `<skill name="review" location="/s/review/SKILL.md">\nReferences are relative to /s/review.\n\nsynthetic skill body\n</skill>${rest}`;
 
-test("a skill block is not a prompt; only the text typed after it is kept (#1)", () => {
-  assert.equal(extractUserPrompt(msg(skillBlock(""), "skill-only")), undefined);
-  assert.equal(extractUserPrompt(msg(skillBlock("\n\nfix the flaky test"), "skill-args"))?.text, "fix the flaky test");
+test("a skill block reads as the /skill: command that produced it (#1, #38)", () => {
+  assert.equal(extractUserPrompt(msg(skillBlock(""), "skill-only"))?.text, "/skill:review");
+  assert.equal(extractUserPrompt(msg(skillBlock("\n\nfix the flaky test"), "skill-args"))?.text, "/skill:review fix the flaky test");
+  assert.equal(extractUserPrompt(msg(skillBlock("\n\n  fix\nit  "), "skill-multi"))?.text, "/skill:review fix\nit", "args are trimmed, inner newlines kept");
 });
 
 test("a prompt that merely mentions a skill tag is kept whole (#1)", () => {

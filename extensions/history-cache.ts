@@ -17,7 +17,7 @@ import { basename, dirname, join } from "node:path";
 import { MAX_HISTORY } from "./history-store.ts";
 
 /** Bumped when the on-disk shape changes; a cache of any other version is ignored and rebuilt. */
-export const CACHE_VERSION = 3;
+export const CACHE_VERSION = 4;
 export const CACHE_FILE_NAME = "prompt-history.cache";
 /** Bytes of a file's head that are hashed to tell a rewritten file from an appended one (git-index style). */
 export const HEAD_BYTES = 4096;
