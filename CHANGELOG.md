@@ -12,6 +12,8 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Fixed
 
+- In the search overlay, Backspace, Delete, Left and Right step over a whole emoji (or other multi-code-point character) instead of splitting it.
+- A search query wider than the overlay now scrolls to keep the cursor in view at reasonable widths (the query row has width − 15 columns for the query, so the cursor, and the "…" marks of a query scrolled on both sides, need a width of about 18 or more), with "…" marking the hidden ends, instead of pushing the right border out; the footer hint no longer overflows by a column at narrow widths.
 - Messages that [pelegate](https://github.com/jszaday/pi-pelegate) delivers to a session in its `<pelegate from="` envelope (replies, peer messages, delegated task prompts) are no longer recorded as prompts you typed, so they no longer appear in search or Up/Down. Without pelegate nothing changes. Prompts that merely mention `<pelegate` are kept.
 
 ### Changed

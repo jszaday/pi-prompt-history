@@ -38,6 +38,26 @@ import { archiveEnabled, defaultArchivePath, type PromptArchive } from "./histor
 import { buildStore } from "./session-history.ts";
 import { claudeHistoryPath, claudeImportEnabled, loadClaudeHistory } from "./claude-history.ts";
 
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+/** Start offset of the grapheme that ends at `index` (code units), so one press removes a whole emoji. */
+function graphemeBefore(text: string, index: number): number {
+  let start = 0;
+  for (const { index: at, segment } of graphemes.segment(text)) {
+    if (at + segment.length >= index) return at;
+    start = at + segment.length;
+  }
+  return start;
+}
+
+/** End offset of the grapheme that starts at or contains `index`. */
+function graphemeAfter(text: string, index: number): number {
+  for (const { index: at, segment } of graphemes.segment(text)) {
+    if (at + segment.length > index) return at + segment.length;
+  }
+  return text.length;
+}
+
 type SearchDirection = "reverse" | "forward";
 
 /** A listed search result: a store entry, or an archive match (search-only, after the store's matches). */
@@ -175,26 +195,27 @@ export class HistorySearchComponent implements Focusable {
       return;
     }
     if (matchesKey(data, "ctrl+b") || matchesKey(data, "left")) {
-      this.cursor = Math.max(0, this.cursor - 1);
+      this.cursor = graphemeBefore(this.query, this.cursor);
       this.requestRender();
       return;
     }
     if (matchesKey(data, "ctrl+f") || matchesKey(data, "right")) {
-      this.cursor = Math.min(this.query.length, this.cursor + 1);
+      this.cursor = graphemeAfter(this.query, this.cursor);
       this.requestRender();
       return;
     }
     if (matchesKey(data, "ctrl+h") || matchesKey(data, "backspace")) {
       if (this.cursor > 0) {
-        this.query = this.query.slice(0, this.cursor - 1) + this.query.slice(this.cursor);
-        this.cursor--;
+        const start = graphemeBefore(this.query, this.cursor);
+        this.query = this.query.slice(0, start) + this.query.slice(this.cursor);
+        this.cursor = start;
         this.afterQueryChange();
       }
       return;
     }
     if (matchesKey(data, "ctrl+d") || matchesKey(data, "delete")) {
       if (this.cursor < this.query.length) {
-        this.query = this.query.slice(0, this.cursor) + this.query.slice(this.cursor + 1);
+        this.query = this.query.slice(0, this.cursor) + this.query.slice(graphemeAfter(this.query, this.cursor));
         this.afterQueryChange();
       }
       return;
@@ -334,19 +355,20 @@ export class HistorySearchComponent implements Focusable {
     const listMax = Math.max(1, rows - 5);
 
     const lines: string[] = [];
-    const pad = (s: string) => s + " ".repeat(Math.max(0, innerW - visibleWidth(s)));
+    // Clip as well as pad: a row wider than the box would push the right border out.
+    const pad = (s: string) => {
+      const fitted = truncateToWidth(s, innerW, "…");
+      return fitted + " ".repeat(Math.max(0, innerW - visibleWidth(fitted)));
+    };
     const row = (content: string) => th.fg("border", "│") + pad(content) + th.fg("border", "│");
 
     lines.push(th.fg("border", "╭" + "─".repeat(innerW) + "╮"));
 
     const directionTag = this.direction === "reverse" ? "reverse" : "forward";
+    const queryPrefix = " " + th.fg("dim", `(${directionTag})`) + " " + th.fg("accent", ">") + " ";
     const queryLine =
-      " " +
-      th.fg("dim", `(${directionTag})`) +
-      " " +
-      th.fg("accent", ">") +
-      " " +
-      this.renderQuery() +
+      queryPrefix +
+      this.renderQuery(innerW - visibleWidth(queryPrefix)) +
       (this.store.loading ? " " + th.fg("dim", "· loading history…") : "") +
       (this.archiveLister.searching
         ? " " + th.fg("dim", "· searching archive…")
@@ -391,12 +413,33 @@ export class HistorySearchComponent implements Focusable {
     return lines;
   }
 
-  private renderQuery(): string {
-    const before = this.query.slice(0, this.cursor);
-    const at = this.query[this.cursor] ?? " ";
-    const after = this.query.slice(this.cursor + 1);
+  /** The query with the cursor cell, scrolled with "…" marks so the cursor stays inside `budget` columns. */
+  private renderQuery(budget: number): string {
     const marker = this.focused ? CURSOR_MARKER : "";
-    return `${before}${marker}\x1b[7m${at}\x1b[27m${after}`;
+    const cells = [...graphemes.segment(this.query)].map((g) => ({ at: g.index, text: g.segment, width: visibleWidth(g.segment) }));
+    const cursorCell = cells.findIndex((c) => c.at >= this.cursor);
+    const atEnd = cursorCell < 0;
+    const cur = atEnd ? cells.length : cursorCell;
+    const curWidth = atEnd ? 1 : Math.max(1, cells[cur]!.width);
+    const room = Math.max(curWidth, budget);
+    const cursorText = atEnd ? " " : cells[cur]!.text;
+    const reverse = (t: string) => `${marker}\x1b[7m${t}\x1b[27m`;
+
+    // Scroll left until the cursor cell fits with the marks of whatever stays hidden at either end. The
+    // window to the right of the cursor is filled greedily, keeping a column for the right mark.
+    const used = (from: number) => cells.slice(from, cur).reduce((w, c) => w + c.width, 0) + curWidth + (from > 0 ? 1 : 0);
+    const fill = (from: number) => {
+      let to = cur + 1;
+      let width = used(from);
+      while (to < cells.length && width + cells[to]!.width + (to + 1 < cells.length ? 1 : 0) <= room) width += cells[to++]!.width;
+      return { to, width: width + (to < cells.length ? 1 : 0) };
+    };
+    let start = 0;
+    while (start < cur && fill(start).width > room) start++;
+    const end = fill(start).to;
+    const hiddenEnd = end < cells.length;
+    const text = (from: number, to: number) => cells.slice(from, to).map((c) => c.text).join("");
+    return (start > 0 ? "…" : "") + text(start, cur) + reverse(cursorText) + text(cur + 1, end) + (hiddenEnd ? "…" : "");
   }
 
   invalidate(): void {}
@@ -408,7 +451,7 @@ export class HistorySearchComponent implements Focusable {
   }
 }
 
-class PromptHistoryEditor extends CustomEditor {
+export class PromptHistoryEditor extends CustomEditor {
   onSearch?: (direction: SearchDirection) => void;
 
   // Unique name: the base Editor already has private `historyIndex`/
