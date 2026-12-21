@@ -1,0 +1,31 @@
+name: pi-tui drift
+
+# The matcher in extensions/fold-match.ts copies pi-tui's fuzzyFilter scoring, and test/fold-match.test.ts pins it to
+# whichever pi-tui is installed. The regular CI installs the version in package-lock.json, so it cannot see a newer
+# pi-tui that changes scoring. This job runs that one test against the newest published pi-tui, weekly and on demand.
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  parity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+        timeout-minutes: 5
+      - run: npm install --no-save @earendil-works/pi-tui@latest
+        timeout-minutes: 5
+      - run: npm ls @earendil-works/pi-tui
+      - run: node --test test/fold-match.test.ts
+        timeout-minutes: 5
