@@ -19,21 +19,21 @@ Start pi with the extension loaded (`pi -e ./extensions/prompt-history.ts`, or t
 - [ ] Press Ctrl+R (and separately Ctrl+S). Expect: the overlay opens at once, with "loading history…" until files are read; matches are newest first.
 - [ ] Type a query with letters out of order (`rfc` for `refactor`). Expect: fuzzy matches; clearing the query shows everything.
 - [ ] Ctrl+R again and Ctrl+S inside the overlay. Expect: selection moves to the next older and next newer match; Up/Ctrl+P/Down/Ctrl+N/Tab also move it.
-- [ ] Enter on a selection. Expect: the prompt is in the editor, cursor at its end, not submitted.
+- [ ] Enter on a selection. Expect: the overlay closes and the prompt is in the editor with the cursor at its end, not submitted.
 - [ ] Type a long query, wider than the overlay, and narrow the terminal. Expect: the query scrolls with "…" at hidden ends; no border is pushed out or wraps.
 - [ ] Type an emoji in the query and press Backspace, Left, Right. Expect: each step crosses the whole emoji.
 - [ ] Emacs keys in the query: `C-a` `C-e` `C-b` `C-f` `C-h` `C-d` `C-u` `C-k` `C-w` `C-y`. Expect: each edits as in readline.
 
 ## Esc and drafts
 
-- [ ] Type a draft, press Ctrl+R, then Esc (repeat with Ctrl+G and Ctrl+C). Expect: the overlay closes and the draft is restored exactly, with the cursor where it was.
-- [ ] Recall a prompt with Up, then press Esc. Expect: pi's normal Esc behavior, with the recalled text still in the editor; nothing is lost silently.
+- [ ] Type a draft, press Ctrl+R, then Esc (repeat with Ctrl+G and Ctrl+C). Expect: the overlay closes and the draft text is restored exactly, with the cursor at the end of it (not where it was before the search).
+- [ ] Recall a prompt with Up, then press Esc in the editor. Expect: whatever pi's own Esc does (the extension does not handle Esc outside the overlay); no error, and history browsing is not corrupted (Up still continues from the same position unless another key was pressed).
 - [ ] Paste a large block (pi shows `[paste #1 …]`), then Ctrl+R and Esc, and also Up then Down back to the draft. Expect: the draft returns as the full pasted text, not the marker.
 - [ ] Submit a prompt, then Up. Expect: it is the newest entry, without a duplicate of an earlier identical prompt.
 
 ## Other keys and content
 
 - [ ] Press Ctrl+P. Expect: pi's own model cycling, not history.
-- [ ] Start a session with `/skill:<name> text`, then Up in a new session. Expect: the typed text, not the skill's expanded body.
+- [ ] Submit `/skill:<name> fix it`, then restart pi and press Up. Expect: `fix it` (a bare `/skill:<name>` is not recalled after a restart), and never the skill's expanded body.
 - [ ] With Claude Code history present, search a prompt typed there. Expect: it is listed marked `[claude]` and never appears with Up/Down.
 - [ ] In a session that never uses history (no Up/Ctrl+R), check startup time. Expect: no delay (history loads lazily).

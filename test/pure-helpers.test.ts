@@ -23,6 +23,11 @@ test("stripSkillBlock: keeps typed text, drops the block, leaves lookalikes whol
   assert.equal(stripSkillBlock(unclosed), unclosed, "no closing tag, so not a block");
   const mid = `see ${block}`;
   assert.equal(stripSkillBlock(mid), mid, "a block that does not start the message is typed text");
+  // Each newline in pi's parseSkillBlock pattern is required: without it the text is typed text, kept whole.
+  const noNewlineAfterOpen = '<skill name="review" location="/s/SKILL.md">body\n</skill>';
+  assert.equal(stripSkillBlock(noNewlineAfterOpen), noNewlineAfterOpen, "no newline after the opening tag");
+  const noNewlineBeforeClose = '<skill name="review" location="/s/SKILL.md">\nbody</skill>';
+  assert.equal(stripSkillBlock(noNewlineBeforeClose), noNewlineBeforeClose, "no newline before the closing tag");
   assert.equal(stripSkillBlock(`${block}\nno blank line`), `${block}\nno blank line`, "text must follow after a blank line");
 });
 
