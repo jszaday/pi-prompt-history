@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { visibleWidth } from "@earendil-works/pi-tui";
+import { CURSOR_MARKER, visibleWidth } from "@earendil-works/pi-tui";
 import { PromptHistoryStore } from "../extensions/history-store.ts";
 import { HistorySearchComponent } from "../extensions/prompt-history.ts";
 
@@ -69,4 +69,36 @@ test("a query of wide characters never overflows the row", async () => {
   const { type, component } = await overlay();
   type(FAMILY.repeat(30) + "漢字".repeat(20));
   for (const line of component.render(25)) assert.ok(visibleWidth(line) <= 25, JSON.stringify(line));
+});
+
+const CURSOR_VIDEO = "\x1b[7m";
+
+test("a cursor in the middle of a long query stays visible, with its reverse-video cell and marker", async () => {
+  const query = "abcdefghij0123456789";
+  for (const width of [18, 20, 22, 24, 30, 40]) {
+    const { type, send, component } = await overlay();
+    component.focused = true;
+    type(query);
+    send("\x01", ...Array(10).fill(RIGHT)); // C-a, then 10 Rights: the cursor is on the first "0"
+    const row = component.render(width)[1]!;
+    assert.ok(visibleWidth(row) <= width, `width ${width}: ${JSON.stringify(row)}`);
+    assert.ok(row.includes(CURSOR_VIDEO + "0"), `width ${width}: the cursor cell shows in ${JSON.stringify(row)}`);
+    assert.ok(row.includes(CURSOR_MARKER), `width ${width}: the cursor marker survives in ${JSON.stringify(row)}`);
+  }
+});
+
+test("a mid-query cursor stays visible after Left presses, and in a query of wide characters", async () => {
+  const typed = await overlay();
+  typed.component.focused = true;
+  typed.type("abcdefghij0123456789");
+  typed.send(...Array(10).fill(LEFT));
+  assert.ok(typed.component.render(20)[1]!.includes(CURSOR_VIDEO + "0"));
+
+  const wide = await overlay();
+  wide.component.focused = true;
+  wide.type("漢字".repeat(10));
+  wide.send("\x01", ...Array(10).fill(RIGHT));
+  const row = wide.component.render(22)[1]!;
+  assert.ok(visibleWidth(row) <= 22, JSON.stringify(row));
+  assert.ok(row.includes(CURSOR_VIDEO) && row.includes(CURSOR_MARKER), JSON.stringify(row));
 });

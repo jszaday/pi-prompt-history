@@ -425,14 +425,18 @@ export class HistorySearchComponent implements Focusable {
     const cursorText = atEnd ? " " : cells[cur]!.text;
     const reverse = (t: string) => `${marker}\x1b[7m${t}\x1b[27m`;
 
-    // Scroll left until the cursor cell fits (with a mark for the hidden start).
-    let start = 0;
+    // Scroll left until the cursor cell fits with the marks of whatever stays hidden at either end. The
+    // window to the right of the cursor is filled greedily, keeping a column for the right mark.
     const used = (from: number) => cells.slice(from, cur).reduce((w, c) => w + c.width, 0) + curWidth + (from > 0 ? 1 : 0);
-    while (start < cur && used(start) > room) start++;
-    // Fill to the right with what still fits (keeping a column for the mark of a hidden end).
-    let end = cur + 1;
-    let width = used(start);
-    while (end < cells.length && width + cells[end]!.width + (end + 1 < cells.length ? 1 : 0) <= room) width += cells[end++]!.width;
+    const fill = (from: number) => {
+      let to = cur + 1;
+      let width = used(from);
+      while (to < cells.length && width + cells[to]!.width + (to + 1 < cells.length ? 1 : 0) <= room) width += cells[to++]!.width;
+      return { to, width: width + (to < cells.length ? 1 : 0) };
+    };
+    let start = 0;
+    while (start < cur && fill(start).width > room) start++;
+    const end = fill(start).to;
     const hiddenEnd = end < cells.length;
     const text = (from: number, to: number) => cells.slice(from, to).map((c) => c.text).join("");
     return (start > 0 ? "…" : "") + text(start, cur) + reverse(cursorText) + text(cur + 1, end) + (hiddenEnd ? "…" : "");
