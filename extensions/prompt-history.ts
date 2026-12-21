@@ -58,6 +58,15 @@ function graphemeAfter(text: string, index: number): number {
   return text.length;
 }
 
+/** `index` moved forward to the end of the grapheme that contains it, when it falls inside one. */
+function graphemeSnap(text: string, index: number): number {
+  for (const { index: at, segment } of graphemes.segment(text)) {
+    if (at >= index) return index;
+    if (at + segment.length > index) return at + segment.length;
+  }
+  return index;
+}
+
 type SearchDirection = "reverse" | "forward";
 
 /** A listed search result: a store entry, or an archive match (search-only, after the store's matches). */
@@ -254,17 +263,17 @@ export class HistorySearchComponent implements Focusable {
   private decodePrintable(data: string): string | undefined {
     const kitty = decodeKittyPrintable(data);
     if (kitty !== undefined) return kitty;
-    if (data.length === 1) {
-      const code = data.charCodeAt(0);
-      if (code >= 32 && code !== 127) return data;
-    }
+    // A terminal delivers an emoji as one chunk. Any control character (an escape sequence, so a
+    // bracketed paste too, a newline, a tab) rejects the whole chunk; paste is tracked in #43.
+    if (data.length > 0 && !/[\u0000-\u001f\u007f-\u009f]/.test(data)) return data;
     return undefined;
   }
 
   private insertText(text: string): void {
     if (!text) return;
     this.query = this.query.slice(0, this.cursor) + text + this.query.slice(this.cursor);
-    this.cursor += text.length;
+    // The text can join the grapheme after it (a regional indicator before a flag): end the cursor outside it.
+    this.cursor = graphemeSnap(this.query, this.cursor + text.length);
     this.afterQueryChange();
   }
 
@@ -365,7 +374,9 @@ export class HistorySearchComponent implements Focusable {
     lines.push(th.fg("border", "╭" + "─".repeat(innerW) + "╮"));
 
     const directionTag = this.direction === "reverse" ? "reverse" : "forward";
-    const queryPrefix = " " + th.fg("dim", `(${directionTag})`) + " " + th.fg("accent", ">") + " ";
+    let queryPrefix = " " + th.fg("dim", `(${directionTag})`) + " " + th.fg("accent", ">") + " ";
+    // In a very narrow overlay the direction tag would leave no room for the cursor: drop it.
+    if (innerW - visibleWidth(queryPrefix) < 3) queryPrefix = " " + th.fg("accent", ">") + " ";
     const queryLine =
       queryPrefix +
       this.renderQuery(innerW - visibleWidth(queryPrefix)) +
@@ -410,7 +421,8 @@ export class HistorySearchComponent implements Focusable {
 
     lines.push(th.fg("border", "╰" + "─".repeat(innerW) + "╯"));
 
-    return lines;
+    // Below 3 columns not even the borders fit: clip rather than overflow.
+    return width < 3 ? lines.map((l) => truncateToWidth(l, width, "")) : lines;
   }
 
   /** The query with the cursor cell, scrolled with "…" marks so the cursor stays inside `budget` columns. */
@@ -424,6 +436,8 @@ export class HistorySearchComponent implements Focusable {
     const room = Math.max(curWidth, budget);
     const cursorText = atEnd ? " " : cells[cur]!.text;
     const reverse = (t: string) => `${marker}\x1b[7m${t}\x1b[27m`;
+    // No room for a "…" beside the cursor: the cursor alone.
+    if (room <= curWidth) return reverse(cursorText);
 
     // Scroll left until the cursor cell fits with the marks of whatever stays hidden at either end. The
     // window to the right of the cursor is filled greedily, keeping a column for the right mark.
@@ -436,8 +450,10 @@ export class HistorySearchComponent implements Focusable {
     };
     let start = 0;
     while (start < cur && fill(start).width > room) start++;
-    const end = fill(start).to;
-    const hiddenEnd = end < cells.length;
+    // Both marks may not fit even with the cursor first on the row: keep the left one and drop the right.
+    const tight = fill(start).width > room;
+    const end = tight ? cur + 1 : fill(start).to;
+    const hiddenEnd = !tight && end < cells.length;
     const text = (from: number, to: number) => cells.slice(from, to).map((c) => c.text).join("");
     return (start > 0 ? "…" : "") + text(start, cur) + reverse(cursorText) + text(cur + 1, end) + (hiddenEnd ? "…" : "");
   }
@@ -480,11 +496,14 @@ export class PromptHistoryEditor extends CustomEditor {
   }
 
   override handleInput(data: string): void {
+    // Cancelling search restores the draft, so an Up queued before it would replay over it afterwards.
     if (matchesKey(data, "ctrl+r")) {
+      this.promptHistory.clearQueued();
       this.onSearch?.("reverse");
       return;
     }
     if (matchesKey(data, "ctrl+s")) {
+      this.promptHistory.clearQueued();
       this.onSearch?.("forward");
       return;
     }

@@ -102,3 +102,55 @@ test("a mid-query cursor stays visible after Left presses, and in a query of wid
   assert.ok(visibleWidth(row) <= 22, JSON.stringify(row));
   assert.ok(row.includes(CURSOR_VIDEO) && row.includes(CURSOR_MARKER), JSON.stringify(row));
 });
+
+test("a chunk of printable input is inserted whole: an emoji, a flag, a multi-grapheme string", async () => {
+  for (const chunk of ["😀", FLAG, FAMILY, "héllo wörld 漢字 😀🎉"]) {
+    const { send, queryRow } = await overlay();
+    send(chunk);
+    assert.ok(queryRow().includes("> " + chunk), `chunk ${chunk} is in the query: ${queryRow()}`);
+  }
+  const { send, queryRow } = await overlay();
+  send("a😀🎉");
+  send(BACKSPACE); // only the last grapheme goes
+  assert.ok(queryRow().includes("> a😀 "), queryRow());
+});
+
+test("a chunk with a control sequence or control character is not inserted", async () => {
+  for (const chunk of ["\x1b[200~paste\x1b[201~" /* TODO(#43): bracketed paste is not handled */, "a\x1bb", "ab\n", "a\tb", "a\x00b", "a\x7f", "\x1b[31m", "a\x85b"]) {
+    const { send, queryRow } = await overlay();
+    send(chunk);
+    assert.ok(!queryRow().includes("a") && !queryRow().includes("paste") && !queryRow().includes("31m"), `${JSON.stringify(chunk)}: ${queryRow()}`);
+  }
+});
+
+test("inserting a regional indicator before a flag leaves the cursor on a grapheme boundary", async () => {
+  const { send, queryRow, component } = await overlay();
+  component.focused = true;
+  send(FLAG, "\x01"); // C-a: the cursor is before the flag
+  send("🇦"); // joins 🇸 into the cluster 🇦🇸, leaving 🇪 alone
+  send(BACKSPACE); // after the snap the cursor is after 🇦🇸, so this removes the whole cluster
+  assert.ok(queryRow().includes("🇪") && !queryRow().includes("🇦") && !queryRow().includes("🇸"), `the cluster 🇦🇸 went in one Backspace: ${queryRow()}`);
+  const row = component.render(80)[1]!;
+  assert.ok(row.includes(CURSOR_VIDEO + "🇪"), "the cursor draws on the following cluster 🇪");
+});
+
+test("no overlay line is ever wider than the width, down to width 1", async () => {
+  const { type, send, component } = await overlay(["alpha", "beta ".repeat(20)]);
+  component.focused = true;
+  type("0123456789".repeat(3) + FAMILY + "漢字");
+  send("\x01", ...Array(12).fill(RIGHT));
+  for (let width = 1; width <= 40; width++) {
+    for (const line of component.render(width)) assert.ok(visibleWidth(line) <= width, `width ${width}: ${JSON.stringify(line)}`);
+  }
+});
+
+test("the cursor stays visible in the query row at every width that has room for it", async () => {
+  for (let width = 6; width <= 20; width++) {
+    const { type, send, component } = await overlay();
+    component.focused = true;
+    type("abcdefghij0123456789");
+    send("\x01", ...Array(10).fill(RIGHT)); // the cursor is on the first "0"
+    const row = component.render(width)[1]!;
+    assert.ok(row.includes(CURSOR_VIDEO) && row.includes(CURSOR_MARKER), `width ${width}: ${JSON.stringify(row)}`);
+  }
+});

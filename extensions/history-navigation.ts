@@ -45,6 +45,11 @@ export class HistoryNavigator {
     this.draft = "";
   }
 
+  /** Drop presses queued during the load, keeping the browsing position and draft (search opened over them). */
+  clearQueued(): void {
+    this.queued = [];
+  }
+
   navigate(direction: "previous" | "next"): void {
     if (!this.store.loaded) {
       // Navigating needs the complete, stable list (indices shift as entries
