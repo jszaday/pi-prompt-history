@@ -194,13 +194,12 @@ async function loadWithCache(
 ): Promise<void> {
   const prior = await readCache(cache.path, sessionDir);
   const salt = prior?.salt ?? newSalt();
-  const writtenAt = prior?.writtenAt ?? 0;
   const next = new Map<string, CacheEntry>();
   const partials = new Map<string, CachedLine>();
   let dirty = !prior;
 
   /** Reads the bytes after the cached offset (and, for an append, checks the head first); undefined means "read the whole file". */
-  const readTail = async (file: string, entry: CacheEntry, st: { mtimeMs: number }, appended: boolean): Promise<Refreshed | undefined> => {
+  const readTail = async (file: string, entry: CacheEntry, st: { mtimeMs: number; scannedAt: number }, appended: boolean): Promise<Refreshed | undefined> => {
     const fh = await open(file, "r");
     try {
       const end = appended ? (await fh.stat()).size : entry.size;
@@ -217,6 +216,7 @@ async function loadWithCache(
         ...entry,
         size: entry.offset + got,
         mtimeMs: st.mtimeMs,
+        scannedAt: st.scannedAt,
         offset: entry.offset + scan.complete,
         lines: scan.lines.length ? [...entry.lines, ...scan.lines] : entry.lines,
       };
@@ -226,7 +226,7 @@ async function loadWithCache(
     }
   };
 
-  const readWhole = async (file: string, st: { ino: number; mtimeMs: number }): Promise<Refreshed> => {
+  const readWhole = async (file: string, st: { ino: number; mtimeMs: number; scannedAt: number }): Promise<Refreshed> => {
     const content = await readFile(file, signal);
     const bytes = typeof content === "string" ? Buffer.from(content, "utf8") : Buffer.from(content.buffer, content.byteOffset, content.byteLength);
     onRead?.({ kind: "full", file, from: 0, to: bytes.length });
@@ -236,6 +236,7 @@ async function loadWithCache(
       ino: st.ino,
       size: bytes.length,
       mtimeMs: st.mtimeMs,
+      scannedAt: st.scannedAt,
       offset: scan.complete,
       headLen,
       head: hashHead(bytes.subarray(0, headLen), salt),
@@ -247,9 +248,11 @@ async function loadWithCache(
   for (const file of files) {
     if (signal?.aborted) return;
     try {
-      const st = await stat(file);
+      // Taken before the stat so the racy window never starts later than the stat it guards.
+      const scannedAt = Date.now();
+      const st = { ...(await stat(file)), scannedAt };
       const before = prior?.files.get(file);
-      const change = classifyFile(before, st, writtenAt);
+      const change = classifyFile(before, st);
       let refreshed: Refreshed | undefined;
       if (before && change === "unchanged") {
         // Nothing to read unless the last scan ended inside an unterminated line.
@@ -273,6 +276,7 @@ async function loadWithCache(
   /** Files already read in full during the selection passes; a second failure drops the entry instead of looping. */
   const rescanned = new Set<string>();
   const repair = async (file: string): Promise<void> => {
+    const scannedAt = Date.now();
     dirty = true;
     if (rescanned.has(file)) {
       // Still inconsistent after a full read: the file is changing under us. The next load reads it again.
@@ -281,7 +285,7 @@ async function loadWithCache(
     }
     rescanned.add(file);
     try {
-      const refreshed = await readWhole(file, await stat(file));
+      const refreshed = await readWhole(file, { ...(await stat(file)), scannedAt });
       next.set(file, refreshed.entry);
       if (refreshed.partial) partials.set(file, refreshed.partial);
       else partials.delete(file);

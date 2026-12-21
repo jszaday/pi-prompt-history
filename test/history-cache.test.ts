@@ -202,16 +202,57 @@ test("negative control: the same edit to an old file is trusted, so only the rac
   assert.equal(kinds(warm.events, "line").length, 1);
 });
 
+test("racy window is anchored at the file's own scan time, not at the cache write (#26)", async () => {
+  const { dir, cache } = fixture();
+  // Modified 10 s ago and scanned a moment later; the cache itself was written much later (a long load), within 2 s of the mtime.
+  const a = session(dir, "a", [rec("alpha", 1)]);
+  const b = session(dir, "b", [rec("beta", 2)]);
+  const stamp = Math.floor(Date.now() / 1000) - 10;
+  utimesSync(a, stamp, stamp);
+  await run(dir, cache);
+  const json = loadJson(cache);
+  json.writtenAt = stamp * 1000 + 500;
+  for (const entry of Object.values(json.files)) entry.scannedAt = Date.now() - 5000;
+  saveJson(cache, json);
+  const warm = await run(dir, cache);
+  assert.deepEqual(warm.texts, ["beta", "alpha"]);
+  assert.equal(kinds(warm.events, "full").length, 0, "an entry scanned 4 s after its mtime is trusted whatever the cache write time says");
+  // Negative control: a file whose mtime is within the window of its own scan time is still read again.
+  const json2 = loadJson(cache);
+  json2.files[a]!.scannedAt = stamp * 1000 + 500;
+  saveJson(cache, json2);
+  const racy = await run(dir, cache);
+  assert.deepEqual(kinds(racy.events, "full").map((e) => e.file), [a], "only the file scanned inside its own tick is read whole");
+  assert.ok(b);
+});
+
+test("a cache write sweeps stale temporary files of its own name and leaves fresh and foreign ones (#26)", async () => {
+  const { dir, cache } = fixture();
+  const parent = join(cache, "..");
+  const stale = `${cache}.4242.deadbeef.tmp`;
+  const fresh = `${cache}.4343.cafef00d.tmp`;
+  const foreign = join(parent, "other.4242.deadbeef.tmp");
+  const lookalike = `${cache}.notapid.deadbeef.tmp`;
+  for (const f of [stale, fresh, foreign, lookalike]) writeFileSync(f, "x");
+  const long = Math.floor(Date.now() / 1000) - 86400;
+  for (const f of [stale, foreign, lookalike]) utimesSync(f, long, long);
+  session(dir, "a", [rec("alpha", 1)]);
+  await run(dir, cache);
+  assert.equal(existsSync(stale), false, "a day-old temporary file of the cache was removed");
+  assert.equal(existsSync(fresh), true, "a recent one may belong to a live writer in another session");
+  assert.equal(existsSync(foreign), true);
+  assert.equal(existsSync(lookalike), true);
+});
+
 test("classifyFile: each stat difference maps to the read it needs", () => {
-  const entry = { ino: 7, size: 100, mtimeMs: 1_000_000, offset: 100, headLen: 100, head: "h", lines: [] };
-  const old = 10_000_000;
-  assert.equal(classifyFile(undefined, { ino: 7, size: 100, mtimeMs: 1_000_000 }, old), "full");
-  assert.equal(classifyFile(entry, { ino: 7, size: 100, mtimeMs: 1_000_000 }, old), "unchanged");
-  assert.equal(classifyFile(entry, { ino: 7, size: 100, mtimeMs: 1_000_001 }, old), "full");
-  assert.equal(classifyFile(entry, { ino: 8, size: 100, mtimeMs: 1_000_000 }, old), "full");
-  assert.equal(classifyFile(entry, { ino: 7, size: 99, mtimeMs: 1_000_000 }, old), "full");
-  assert.equal(classifyFile(entry, { ino: 7, size: 150, mtimeMs: 1_000_500 }, old), "append");
-  assert.equal(classifyFile(entry, { ino: 7, size: 100, mtimeMs: 1_000_000 }, 1_000_000 + 500), "full", "racy: written within the window of the mtime");
+  const entry = { ino: 7, size: 100, mtimeMs: 1_000_000, scannedAt: 10_000_000, offset: 100, headLen: 100, head: "h", lines: [] };
+  assert.equal(classifyFile(undefined, { ino: 7, size: 100, mtimeMs: 1_000_000 }), "full");
+  assert.equal(classifyFile(entry, { ino: 7, size: 100, mtimeMs: 1_000_000 }), "unchanged");
+  assert.equal(classifyFile(entry, { ino: 7, size: 100, mtimeMs: 1_000_001 }), "full");
+  assert.equal(classifyFile(entry, { ino: 8, size: 100, mtimeMs: 1_000_000 }), "full");
+  assert.equal(classifyFile(entry, { ino: 7, size: 99, mtimeMs: 1_000_000 }), "full");
+  assert.equal(classifyFile(entry, { ino: 7, size: 150, mtimeMs: 1_000_500 }), "append");
+  assert.equal(classifyFile({ ...entry, scannedAt: 1_000_000 + 500 }, { ino: 7, size: 100, mtimeMs: 1_000_000 }), "full", "racy: scanned within the window of the mtime");
 });
 
 test("the cache file holds positions only, never prompt text", async () => {
@@ -505,7 +546,7 @@ test("when the kept lines hold too few unique prompts, pruned files are read in 
 });
 
 test("pruneLines leaves a cache within the budget untouched", () => {
-  const entry: CacheEntry = { ino: 1, size: 10, mtimeMs: 1, offset: 10, headLen: 10, head: "h", lines: [[0, 5, 1]] };
+  const entry: CacheEntry = { ino: 1, size: 10, mtimeMs: 1, scannedAt: 1, offset: 10, headLen: 10, head: "h", lines: [[0, 5, 1]] };
   const files = new Map([["a", entry]]);
   assert.equal(pruneLines(files), files);
 });
@@ -762,6 +803,7 @@ test("pruneLines keeps the later arrival among equal timestamps", () => {
     ino: 1,
     size: 100,
     mtimeMs: 1,
+    scannedAt: 1,
     offset: 100,
     headLen: 10,
     head: "h",

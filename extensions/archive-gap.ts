@@ -40,8 +40,8 @@ export interface Gap {
 /** What `file` needs archived given its record, or undefined when the record is current. */
 export async function readGap(file: string, record: FileRecord | undefined, salt: string): Promise<Gap | undefined> {
   const st = await stat(file);
-  const entry: CacheEntry | undefined = record && { ino: record.ino, size: record.size, mtimeMs: record.mtime, offset: record.offset, headLen: record.head_len, head: record.head, lines: [] };
-  const change = classifyFile(entry, st, record?.written_at ?? 0);
+  const entry: CacheEntry | undefined = record && { ino: record.ino, size: record.size, mtimeMs: record.mtime, scannedAt: record.written_at, offset: record.offset, headLen: record.head_len, head: record.head, lines: [] };
+  const change = classifyFile(entry, st);
   if (record && change !== "full") {
     if (change === "unchanged" && record.offset >= record.size) return undefined;
     const fh = await open(file, "r");
