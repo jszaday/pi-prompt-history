@@ -381,3 +381,11 @@ test("random adds in any order match the order the re-sorting store produced, wi
     assert.deepEqual(stored(store), referenceOrder(ops), `count=${count}`);
   }
 });
+
+test("prompts differing only by newlines are distinct (#5)", async () => {
+  const store = await loadOps([]);
+  store.record("a\nb");
+  assert.equal(store.has("ab"), false);
+  store.record("ab");
+  assert.deepEqual(store.entriesDescending().map((e) => e.text).sort(), ["a\nb", "ab"]);
+});

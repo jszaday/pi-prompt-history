@@ -14,6 +14,8 @@ All notable changes to this project are documented in this file. The format foll
 
 - In the search overlay, Backspace, Delete, Left and Right step over a whole emoji (or other multi-code-point character) instead of splitting it.
 - A search query wider than the overlay now scrolls to keep the cursor in view at reasonable widths (the query row has width − 15 columns for the query, so the cursor, and the "…" marks of a query scrolled on both sides, need a width of about 18 or more), with "…" marking the hidden ends, instead of pushing the right border out; the footer hint no longer overflows by a column at narrow widths.
+- A search query wider than the overlay now scrolls to keep the cursor in view, with "…" marking the hidden ends, instead of pushing the right border out; the footer hint no longer overflows by a column at narrow widths.
+- Two prompts that differ only by newlines (`a\nb` and `ab`) are no longer treated as the same prompt. A prompt that pi replays on resume, fork or tree is still recognised, because a prompt with several text blocks is now read with its blocks joined with no separator, as pi joins them, where it used to be read with a newline between them. An existing search archive keeps the old newline-joined text of such prompts it already holds. Fixes #5.
 - Messages that [pelegate](https://github.com/jszaday/pi-pelegate) delivers to a session in its `<pelegate from="` envelope (replies, peer messages, delegated task prompts) are no longer recorded as prompts you typed, so they no longer appear in search or Up/Down. Without pelegate nothing changes. Prompts that merely mention `<pelegate` are kept.
 
 ### Changed

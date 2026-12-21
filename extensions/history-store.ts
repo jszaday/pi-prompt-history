@@ -21,7 +21,7 @@ export interface SearchEntry extends HistoryEntry {
 export const MAX_HISTORY = 10_000;
 
 export function dedupeKey(text: string): string {
-  return text.trim().replace(/\n/g, "");
+  return text.trim();
 }
 
 /** Fills the store; it should stop reading when `signal` aborts. */
@@ -186,10 +186,7 @@ export class PromptHistoryStore {
     }
   }
 
-  /**
-   * Whether the prompt is already stored. Compared without newlines: pi joins a
-   * multi-text-block prompt with "" where extractText joins with "\n".
-   */
+  /** Whether the prompt is already stored, compared trimmed. */
   has(text: string): boolean {
     return this.keys.has(dedupeKey(text));
   }

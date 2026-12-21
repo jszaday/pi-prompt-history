@@ -51,3 +51,8 @@ test("isPelegateEnvelope matches envelopes, padded or not, and nothing else", ()
   assert.equal(isPelegateEnvelope("why does <pelegate show up mid-text"), false);
   assert.equal(isPelegateEnvelope(""), false);
 });
+
+test("text blocks join with no separator, as pi joins them, so a replay matches (#5)", () => {
+  const entry = { type: "message", id: "m", timestamp: "2026-01-01T00:00:00.000Z", message: { role: "user", content: [{ type: "text", text: "a" }, { type: "text", text: "b" }] } };
+  assert.equal(extractUserPrompt(entry)?.text, "ab");
+});

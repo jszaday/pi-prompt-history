@@ -68,7 +68,7 @@ export function extractText(content: unknown): string {
           !!block && (block as { type?: string }).type === "text" && typeof (block as { text?: unknown }).text === "string",
       )
       .map((block) => block.text)
-      .join("\n");
+      .join(""); // as pi joins them, so a replayed prompt equals the stored one
   }
   return "";
 }
