@@ -286,7 +286,7 @@ export class ArchiveWriter {
           offset,
           gap.headLen,
           gap.head,
-          Date.now(),
+          gap.scannedAt,
           id,
         );
         expected = this.record(gap.path);

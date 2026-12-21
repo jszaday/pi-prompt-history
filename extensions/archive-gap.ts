@@ -35,10 +35,13 @@ export interface Gap {
   mtime: number;
   headLen: number;
   head: string;
+  /** When the file was stat-ed, read before the stat so the record's racy window starts no later than the stat. */
+  scannedAt: number;
 }
 
 /** What `file` needs archived given its record, or undefined when the record is current. */
 export async function readGap(file: string, record: FileRecord | undefined, salt: string): Promise<Gap | undefined> {
+  const scannedAt = Date.now();
   const st = await stat(file);
   const entry: CacheEntry | undefined = record && { ino: record.ino, size: record.size, mtimeMs: record.mtime, scannedAt: record.written_at, offset: record.offset, headLen: record.head_len, head: record.head, lines: [] };
   const change = classifyFile(entry, st);
@@ -57,7 +60,7 @@ export async function readGap(file: string, record: FileRecord | undefined, salt
           if (n === 0) break;
           got += n;
         }
-        return { path: file, bytes: bytes.subarray(0, got), base: record.offset, reset: false, ino: st.ino, mtime: st.mtimeMs, headLen: record.head_len, head: record.head };
+        return { path: file, bytes: bytes.subarray(0, got), base: record.offset, reset: false, ino: st.ino, mtime: st.mtimeMs, headLen: record.head_len, head: record.head, scannedAt };
       }
     } finally {
       await fh.close();
@@ -65,6 +68,6 @@ export async function readGap(file: string, record: FileRecord | undefined, salt
   }
   const bytes = await readFile(file);
   const headLen = Math.min(bytes.length, HEAD_BYTES);
-  return { path: file, bytes, base: 0, reset: true, ino: st.ino, mtime: st.mtimeMs, headLen, head: hashHead(bytes.subarray(0, headLen), salt) };
+  return { path: file, bytes, base: 0, reset: true, ino: st.ino, mtime: st.mtimeMs, headLen, head: hashHead(bytes.subarray(0, headLen), salt), scannedAt };
 }
 
