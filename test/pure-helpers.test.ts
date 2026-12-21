@@ -15,10 +15,11 @@ test("dedupeKey trims the ends only: inner newlines and case keep prompts apart 
   assert.notEqual(dedupeKey("Fix"), dedupeKey("fix"));
 });
 
-test("stripSkillBlock: keeps typed text, drops the block, leaves lookalikes whole (#1)", () => {
+test("stripSkillBlock: reads a block as its /skill: command, leaves lookalikes whole (#1, #38)", () => {
   const block = '<skill name="review" location="/s/SKILL.md">\nbody\n</skill>';
-  assert.equal(stripSkillBlock(block), "");
-  assert.equal(stripSkillBlock(`  ${block}\n\nfix it \n`), "fix it");
+  assert.equal(stripSkillBlock(block), "/skill:review", "no args: the bare command");
+  assert.equal(stripSkillBlock(`  ${block}\n\nfix it \n`), "/skill:review fix it", "args are trimmed and follow the command");
+  assert.equal(stripSkillBlock(`${block.replace('"review"', '"other"')}\n\nfix it`), "/skill:other fix it", "the name comes from the block");
   const unclosed = '<skill name="review" location="/s/SKILL.md">\nbody';
   assert.equal(stripSkillBlock(unclosed), unclosed, "no closing tag, so not a block");
   const mid = `see ${block}`;
