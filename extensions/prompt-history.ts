@@ -374,7 +374,9 @@ export class HistorySearchComponent implements Focusable {
     lines.push(th.fg("border", "╭" + "─".repeat(innerW) + "╮"));
 
     const directionTag = this.direction === "reverse" ? "reverse" : "forward";
-    const queryPrefix = " " + th.fg("dim", `(${directionTag})`) + " " + th.fg("accent", ">") + " ";
+    let queryPrefix = " " + th.fg("dim", `(${directionTag})`) + " " + th.fg("accent", ">") + " ";
+    // In a very narrow overlay the direction tag would leave no room for the cursor: drop it.
+    if (innerW - visibleWidth(queryPrefix) < 3) queryPrefix = " " + th.fg("accent", ">") + " ";
     const queryLine =
       queryPrefix +
       this.renderQuery(innerW - visibleWidth(queryPrefix)) +
@@ -419,7 +421,8 @@ export class HistorySearchComponent implements Focusable {
 
     lines.push(th.fg("border", "╰" + "─".repeat(innerW) + "╯"));
 
-    return lines;
+    // Below 3 columns not even the borders fit: clip rather than overflow.
+    return width < 3 ? lines.map((l) => truncateToWidth(l, width, "")) : lines;
   }
 
   /** The query with the cursor cell, scrolled with "…" marks so the cursor stays inside `budget` columns. */
@@ -433,6 +436,8 @@ export class HistorySearchComponent implements Focusable {
     const room = Math.max(curWidth, budget);
     const cursorText = atEnd ? " " : cells[cur]!.text;
     const reverse = (t: string) => `${marker}\x1b[7m${t}\x1b[27m`;
+    // No room for a "…" beside the cursor: the cursor alone.
+    if (room <= curWidth) return reverse(cursorText);
 
     // Scroll left until the cursor cell fits with the marks of whatever stays hidden at either end. The
     // window to the right of the cursor is filled greedily, keeping a column for the right mark.
@@ -445,8 +450,10 @@ export class HistorySearchComponent implements Focusable {
     };
     let start = 0;
     while (start < cur && fill(start).width > room) start++;
-    const end = fill(start).to;
-    const hiddenEnd = end < cells.length;
+    // Both marks may not fit even with the cursor first on the row: keep the left one and drop the right.
+    const tight = fill(start).width > room;
+    const end = tight ? cur + 1 : fill(start).to;
+    const hiddenEnd = !tight && end < cells.length;
     const text = (from: number, to: number) => cells.slice(from, to).map((c) => c.text).join("");
     return (start > 0 ? "…" : "") + text(start, cur) + reverse(cursorText) + text(cur + 1, end) + (hiddenEnd ? "…" : "");
   }

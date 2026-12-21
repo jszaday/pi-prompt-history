@@ -133,3 +133,24 @@ test("inserting a regional indicator before a flag leaves the cursor on a graphe
   const row = component.render(80)[1]!;
   assert.ok(row.includes(CURSOR_VIDEO + "🇪"), "the cursor draws on the following cluster 🇪");
 });
+
+test("no overlay line is ever wider than the width, down to width 1", async () => {
+  const { type, send, component } = await overlay(["alpha", "beta ".repeat(20)]);
+  component.focused = true;
+  type("0123456789".repeat(3) + FAMILY + "漢字");
+  send("\x01", ...Array(12).fill(RIGHT));
+  for (let width = 1; width <= 40; width++) {
+    for (const line of component.render(width)) assert.ok(visibleWidth(line) <= width, `width ${width}: ${JSON.stringify(line)}`);
+  }
+});
+
+test("the cursor stays visible in the query row at every width that has room for it", async () => {
+  for (let width = 6; width <= 20; width++) {
+    const { type, send, component } = await overlay();
+    component.focused = true;
+    type("abcdefghij0123456789");
+    send("\x01", ...Array(10).fill(RIGHT)); // the cursor is on the first "0"
+    const row = component.render(width)[1]!;
+    assert.ok(row.includes(CURSOR_VIDEO) && row.includes(CURSOR_MARKER), `width ${width}: ${JSON.stringify(row)}`);
+  }
+});
