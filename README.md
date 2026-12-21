@@ -80,7 +80,7 @@ npm install
 npm run check
 ```
 
-`npm run check` typechecks the extension against pi's types and runs the unit tests (`node --test`).
+`npm run check` typechecks the extension against pi's types and runs the unit tests (`node --test`). Key handling, drafts and pasting need a live terminal: run the [interactive smoke checklist](docs/smoke-checklist.md) before a release.
 
 ## License
 
