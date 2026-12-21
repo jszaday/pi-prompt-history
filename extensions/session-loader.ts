@@ -5,9 +5,11 @@
 
 import { open, readFile as fsReadFile, readdir, realpath, stat } from "node:fs/promises";
 import { join } from "node:path";
+import { performance } from "node:perf_hooks";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import {
   type CacheEntry,
+  type FileStat,
   type CachedLine,
   classifyFile,
   HEAD_BYTES,
@@ -43,6 +45,8 @@ export interface LoadOptions {
   signal?: AbortSignal;
   /** Replaces the file reader (tests). */
   readFile?: ReadSessionFile;
+  /** Replaces the stat of a session file in the cache path (tests). */
+  stat?: (file: string) => Promise<FileStat>;
   /** Turns the offset-only cache on. Without it the loader reads every file, as before the cache. */
   cache?: CacheOptions;
   /** Observes each read of a session file (tests and measurements). */
@@ -120,6 +124,9 @@ export async function collectSessionFiles(
   return out;
 }
 
+/** Longest stretch the cached prompts are added to the store without yielding to the event loop. */
+const REPLAY_SLICE_MS = 8;
+
 /** Cache paths already reported as unwritable, so the notice appears once per process. */
 const reportedUnwritable = new Set<string>();
 
@@ -190,17 +197,16 @@ async function loadWithCache(
   store: PromptHistoryStore,
   extractUserPrompt: PromptExtractor,
   cache: CacheOptions,
-  { signal, readFile = defaultReadFile, onRead }: LoadOptions,
+  { signal, readFile = defaultReadFile, onRead, stat: statFile = stat }: LoadOptions,
 ): Promise<void> {
   const prior = await readCache(cache.path, sessionDir);
   const salt = prior?.salt ?? newSalt();
-  const writtenAt = prior?.writtenAt ?? 0;
   const next = new Map<string, CacheEntry>();
   const partials = new Map<string, CachedLine>();
   let dirty = !prior;
 
   /** Reads the bytes after the cached offset (and, for an append, checks the head first); undefined means "read the whole file". */
-  const readTail = async (file: string, entry: CacheEntry, st: { mtimeMs: number }, appended: boolean): Promise<Refreshed | undefined> => {
+  const readTail = async (file: string, entry: CacheEntry, st: { mtimeMs: number; scannedAt: number }, appended: boolean): Promise<Refreshed | undefined> => {
     const fh = await open(file, "r");
     try {
       const end = appended ? (await fh.stat()).size : entry.size;
@@ -217,6 +223,7 @@ async function loadWithCache(
         ...entry,
         size: entry.offset + got,
         mtimeMs: st.mtimeMs,
+        scannedAt: st.scannedAt,
         offset: entry.offset + scan.complete,
         lines: scan.lines.length ? [...entry.lines, ...scan.lines] : entry.lines,
       };
@@ -226,7 +233,7 @@ async function loadWithCache(
     }
   };
 
-  const readWhole = async (file: string, st: { ino: number; mtimeMs: number }): Promise<Refreshed> => {
+  const readWhole = async (file: string, st: { ino: number; mtimeMs: number; scannedAt: number }): Promise<Refreshed> => {
     const content = await readFile(file, signal);
     const bytes = typeof content === "string" ? Buffer.from(content, "utf8") : Buffer.from(content.buffer, content.byteOffset, content.byteLength);
     onRead?.({ kind: "full", file, from: 0, to: bytes.length });
@@ -236,6 +243,7 @@ async function loadWithCache(
       ino: st.ino,
       size: bytes.length,
       mtimeMs: st.mtimeMs,
+      scannedAt: st.scannedAt,
       offset: scan.complete,
       headLen,
       head: hashHead(bytes.subarray(0, headLen), salt),
@@ -247,9 +255,11 @@ async function loadWithCache(
   for (const file of files) {
     if (signal?.aborted) return;
     try {
-      const st = await stat(file);
+      // Taken before the stat so the racy window never starts later than the stat it guards.
+      const scannedAt = Date.now();
+      const st = { ...(await statFile(file)), scannedAt };
       const before = prior?.files.get(file);
-      const change = classifyFile(before, st, writtenAt);
+      const change = classifyFile(before, st);
       let refreshed: Refreshed | undefined;
       if (before && change === "unchanged") {
         // Nothing to read unless the last scan ended inside an unterminated line.
@@ -273,6 +283,7 @@ async function loadWithCache(
   /** Files already read in full during the selection passes; a second failure drops the entry instead of looping. */
   const rescanned = new Set<string>();
   const repair = async (file: string): Promise<void> => {
+    const scannedAt = Date.now();
     dirty = true;
     if (rescanned.has(file)) {
       // Still inconsistent after a full read: the file is changing under us. The next load reads it again.
@@ -281,7 +292,7 @@ async function loadWithCache(
     }
     rescanned.add(file);
     try {
-      const refreshed = await readWhole(file, await stat(file));
+      const refreshed = await readWhole(file, { ...(await statFile(file)), scannedAt });
       next.set(file, refreshed.entry);
       if (refreshed.partial) partials.set(file, refreshed.partial);
       else partials.delete(file);
@@ -386,7 +397,17 @@ async function loadWithCache(
   }
   // Replay what a full read would have added, in its order, so ties and duplicates land as they would.
   picked.read.sort((a, b) => a.arrival - b.arrival);
-  for (const line of picked.read) store.add(line.text, line.timestamp);
+  // Adding folds each prompt's case, about 5 ms per 10 million characters, so the 10,000 adds are sliced to keep Up/Down and typing responsive (#29).
+  let sliceStart = performance.now();
+  for (const line of picked.read) {
+    store.add(line.text, line.timestamp);
+    if (performance.now() - sliceStart >= REPLAY_SLICE_MS) {
+      await yieldToEventLoop();
+      // An abort here only cuts the in-memory replay short: every file has been scanned, so the cache is complete and still worth saving (a cold build is minutes of work).
+      if (signal?.aborted) break;
+      sliceStart = performance.now();
+    }
+  }
 
   if (!dirty || (next.size === 0 && !prior)) return;
   try {

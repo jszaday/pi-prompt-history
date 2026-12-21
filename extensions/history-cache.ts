@@ -12,21 +12,23 @@
  */
 
 import { createHash, randomBytes } from "node:crypto";
-import { readFile, rename, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { MAX_HISTORY } from "./history-store.ts";
 
 /** Bumped when the on-disk shape changes; a cache of any other version is ignored and rebuilt. */
-export const CACHE_VERSION = 2;
+export const CACHE_VERSION = 3;
 export const CACHE_FILE_NAME = "prompt-history.cache";
 /** Bytes of a file's head that are hashed to tell a rewritten file from an appended one (git-index style). */
 export const HEAD_BYTES = 4096;
 /**
- * An entry whose mtime lies within this window of the cache write cannot be trusted by a
+ * An entry whose mtime lies within this window of its own scan cannot be trusted by a
  * matching stat: the file may have been modified again inside the same timestamp tick.
  * Two seconds covers the coarsest common granularity (FAT); git uses the same rule.
  */
 export const RACY_WINDOW_MS = 2000;
+/** A temporary file of the cache older than this is a leftover of a crashed write, not a live writer's, and is swept. */
+export const STALE_TEMP_MS = 60 * 60 * 1000;
 
 /**
  * Most prompt lines the saved cache keeps, newest first across all files. A warm start needs the
@@ -45,6 +47,8 @@ export interface CacheEntry {
   /** Bytes scanned when the entry was made. */
   size: number;
   mtimeMs: number;
+  /** When the file was stat-ed for this scan (before it was read); the racy rule compares the mtime with this, not with the cache write time. */
+  scannedAt: number;
   /** Offset past the last newline scanned; everything before it is complete lines. */
   offset: number;
   /** Length of the hashed head: min(size, HEAD_BYTES) at the time of the full scan. */
@@ -85,11 +89,11 @@ const isCount = (n: unknown): n is number => typeof n === "number" && Number.isS
 function parseEntry(value: unknown): CacheEntry | undefined {
   const e = value as Partial<CacheEntry> | null;
   if (!e || typeof e !== "object") return undefined;
-  const { ino, size, mtimeMs, offset, headLen, head, lines, pruned } = e;
+  const { ino, size, mtimeMs, scannedAt, offset, headLen, head, lines, pruned } = e;
   if (pruned !== undefined && typeof pruned !== "boolean") return undefined;
   if (!isCount(ino) || !isCount(size) || !isCount(offset) || !isCount(headLen)) return undefined;
   // Number.isFinite is false for anything that is not a finite number, so no separate typeof is needed.
-  if (!Number.isFinite(mtimeMs) || typeof head !== "string" || !Array.isArray(lines)) return undefined;
+  if (!Number.isFinite(mtimeMs) || !Number.isFinite(scannedAt) || typeof head !== "string" || !Array.isArray(lines)) return undefined;
   if (offset > size || headLen > size) return undefined;
   for (const line of lines) {
     if (!Array.isArray(line) || line.length !== 3) return undefined;
@@ -131,9 +135,11 @@ export async function readCache(path: string, root: string): Promise<CacheData |
  * Saves the cache by writing a sibling temporary file and renaming it over `path`, so a
  * reader (another pi session) sees the old file or the new one, never a half-written
  * one. Throws on failure, after removing the temporary file; the caller decides what to say.
+ * Temporary files that a crashed write left beside the cache are swept first.
  */
 export async function writeCache(path: string, root: string, salt: string, files: Map<string, CacheEntry>, now: number = Date.now()): Promise<void> {
   const body = JSON.stringify({ version: CACHE_VERSION, root, salt, writtenAt: now, files: Object.fromEntries(pruneLines(files)) });
+  await sweepStaleTemps(path, now);
   const temp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   try {
     // Owner-only: the file lists session paths and prompt positions.
@@ -142,6 +148,23 @@ export async function writeCache(path: string, root: string, salt: string, files
   } catch (error) {
     await rm(temp, { force: true }).catch(() => {});
     throw error;
+  }
+}
+
+/** Removes `<cache>.<pid>.<hex>.tmp` files older than STALE_TEMP_MS; a younger one may be another session's write in progress. Best effort and silent. */
+async function sweepStaleTemps(path: string, now: number): Promise<void> {
+  const prefix = basename(path) + ".";
+  const own = /^\d+\.[0-9a-f]{8}\.tmp$/;
+  try {
+    const dir = dirname(path);
+    for (const name of await readdir(dir)) {
+      if (!name.startsWith(prefix) || !own.test(name.slice(prefix.length))) continue;
+      const file = join(dir, name);
+      const st = await stat(file).catch(() => undefined);
+      if (st && now - st.mtimeMs > STALE_TEMP_MS) await rm(file, { force: true });
+    }
+  } catch {
+    // Leftovers cost only disk space; never fail a save over them.
   }
 }
 
@@ -171,14 +194,14 @@ export type FileChange = "unchanged" | "append" | "full";
 /**
  * Decides from the stat alone how much of a file must be read again. A grown file with the
  * same inode is an append candidate (the caller still checks the head hash); anything else
- * that differs, and a matching entry that is racy, is read in full.
+ * that differs, and a matching entry that is racy (see `scannedAt`), is read in full.
  */
-export function classifyFile(entry: CacheEntry | undefined, stat: FileStat, writtenAt: number): FileChange {
+export function classifyFile(entry: CacheEntry | undefined, stat: FileStat): FileChange {
   if (!entry || entry.ino !== stat.ino) return "full";
   if (stat.size < entry.size) return "full";
   if (stat.size > entry.size) return "append";
   if (stat.mtimeMs !== entry.mtimeMs) return "full";
-  // Same stat. Git's racy rule: a file modified within the timestamp tick of the cache write
+  // Same stat. Git's racy rule: a file modified within the timestamp tick of its scan
   // can change without changing size or mtime, so a recent entry cannot vouch for itself.
-  return entry.mtimeMs >= writtenAt - RACY_WINDOW_MS ? "full" : "unchanged";
+  return entry.mtimeMs >= entry.scannedAt - RACY_WINDOW_MS ? "full" : "unchanged";
 }

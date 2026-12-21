@@ -202,16 +202,126 @@ test("negative control: the same edit to an old file is trusted, so only the rac
   assert.equal(kinds(warm.events, "line").length, 1);
 });
 
+test("racy window is anchored at the file's own scan time, not at the cache write (#26)", async () => {
+  const { dir, cache } = fixture();
+  // a was modified 10 s ago. The cache write came 5 s after a's mtime (a long load), so a write-time anchor
+  // would trust a, yet a was scanned 0.5 s after its last modification, inside the same timestamp tick.
+  const a = session(dir, "a", [rec("alpha", 1)]);
+  const b = session(dir, "b", [rec("beta", 2)]);
+  const stamp = Math.floor(Date.now() / 1000) - 10;
+  utimesSync(a, stamp, stamp);
+  utimesSync(b, stamp, stamp);
+  await run(dir, cache);
+  const json = loadJson(cache);
+  json.writtenAt = stamp * 1000 + 5000;
+  json.files[a]!.scannedAt = stamp * 1000 + 500;
+  json.files[b]!.scannedAt = stamp * 1000 + 4000;
+  saveJson(cache, json);
+  const warm = await run(dir, cache);
+  assert.deepEqual(warm.texts, ["beta", "alpha"]);
+  assert.deepEqual(kinds(warm.events, "full").map((e) => e.file), [a], "only the file scanned inside its own tick is read whole; b, scanned 4 s after its mtime, is trusted");
+});
+
+test("an entry's scannedAt is taken before its file is stat-ed (#26)", async (t) => {
+  const { dir, cache } = fixture();
+  const a = session(dir, "a", [rec("alpha", 1)]);
+  let clock = 5_000_000_000_000;
+  t.mock.method(Date, "now", () => clock);
+  let statted = 0;
+  const store = new PromptHistoryStore((s, signal) =>
+    loadSessionPrompts(dir, s, extractUserPrompt, {
+      signal,
+      cache: { path: cache },
+      // The stat takes 10 s of (fake) time: an anchor read after it would be later than the stat it must guard.
+      stat: async (file) => {
+        clock += 10_000;
+        statted = clock;
+        return statSync(file);
+      },
+    }),
+  );
+  await store.load();
+  assert.ok(statted > 0, "the injected stat was used");
+  const saved = await readCache(cache, dir);
+  assert.equal(saved!.files.get(a)!.scannedAt, statted - 10_000, "scannedAt is the time before the stat began");
+});
+
+test("a cache write sweeps stale temporary files of its own name and leaves fresh and foreign ones (#26)", async () => {
+  const { dir, cache } = fixture();
+  const parent = join(cache, "..");
+  const stale = `${cache}.4242.deadbeef.tmp`;
+  const fresh = `${cache}.4343.cafef00d.tmp`;
+  const foreign = join(parent, "other.4242.deadbeef.tmp");
+  const lookalike = `${cache}.notapid.deadbeef.tmp`;
+  for (const f of [stale, fresh, foreign, lookalike]) writeFileSync(f, "x");
+  const long = Math.floor(Date.now() / 1000) - 86400;
+  for (const f of [stale, foreign, lookalike]) utimesSync(f, long, long);
+  session(dir, "a", [rec("alpha", 1)]);
+  await run(dir, cache);
+  assert.equal(existsSync(stale), false, "a day-old temporary file of the cache was removed");
+  assert.equal(existsSync(fresh), true, "a recent one may belong to a live writer in another session");
+  assert.equal(existsSync(foreign), true);
+  assert.equal(existsSync(lookalike), true);
+});
+
+test("the warm replay of cached prompts yields to the event loop instead of adding them in one stretch (#29)", async () => {
+  const { dir, cache } = fixture();
+  // Uppercase text, so every add pays a real toLowerCase: about 60 M characters, several slices' worth on any machine.
+  const big = "Q".repeat(150_000);
+  for (let f = 0; f < 4; f++) session(dir, "f" + f, Array.from({ length: 100 }, (_, i) => rec(big + (f * 100 + i), f * 100 + i + 1)));
+  await run(dir, cache);
+  const turns: number[] = [];
+  const adds: number[] = [];
+  let spinning = true;
+  const spin = () => {
+    if (!spinning) return;
+    turns.push(adds.length);
+    setImmediate(spin);
+  };
+  const store = new PromptHistoryStore((s, signal) => loadSessionPrompts(dir, s, extractUserPrompt, { signal, cache: { path: cache } }));
+  const add = store.add.bind(store);
+  store.add = (text, timestamp) => {
+    add(text, timestamp);
+    adds.push(1);
+  };
+  setImmediate(spin);
+  await store.load();
+  spinning = false;
+  assert.equal(store.entriesDescending().length, 400);
+  const during = turns.filter((n) => n > 0 && n < 400);
+  assert.ok(during.length > 0, "the event loop ran between the first and the last add of the replay");
+});
+
+test("an abort during the replay still saves the cache a cold build made (#29)", async () => {
+  const { dir, cache } = fixture();
+  const big = "Q".repeat(150_000);
+  for (let f = 0; f < 4; f++) session(dir, "f" + f, Array.from({ length: 100 }, (_, i) => rec(big + (f * 100 + i), f * 100 + i + 1)));
+  const controller = new AbortController();
+  const store = new PromptHistoryStore((s) => loadSessionPrompts(dir, s, extractUserPrompt, { signal: controller.signal, cache: { path: cache } }));
+  const add = store.add.bind(store);
+  let adds = 0;
+  store.add = (text, timestamp) => {
+    add(text, timestamp);
+    if (++adds === 1) controller.abort();
+  };
+  await store.load();
+  assert.ok(adds < 400, "the replay was cut short");
+  const saved = await readCache(cache, dir);
+  assert.equal(saved?.files.size, 4, "every scanned file is in the saved cache");
+  const warm = await run(dir, cache);
+  assert.equal(kinds(warm.events, "full").length, 0, "the next start reads no file whole");
+  assert.equal(warm.texts.length, 400);
+});
+
 test("classifyFile: each stat difference maps to the read it needs", () => {
-  const entry = { ino: 7, size: 100, mtimeMs: 1_000_000, offset: 100, headLen: 100, head: "h", lines: [] };
-  const old = 10_000_000;
-  assert.equal(classifyFile(undefined, { ino: 7, size: 100, mtimeMs: 1_000_000 }, old), "full");
-  assert.equal(classifyFile(entry, { ino: 7, size: 100, mtimeMs: 1_000_000 }, old), "unchanged");
-  assert.equal(classifyFile(entry, { ino: 7, size: 100, mtimeMs: 1_000_001 }, old), "full");
-  assert.equal(classifyFile(entry, { ino: 8, size: 100, mtimeMs: 1_000_000 }, old), "full");
-  assert.equal(classifyFile(entry, { ino: 7, size: 99, mtimeMs: 1_000_000 }, old), "full");
-  assert.equal(classifyFile(entry, { ino: 7, size: 150, mtimeMs: 1_000_500 }, old), "append");
-  assert.equal(classifyFile(entry, { ino: 7, size: 100, mtimeMs: 1_000_000 }, 1_000_000 + 500), "full", "racy: written within the window of the mtime");
+  const entry = { ino: 7, size: 100, mtimeMs: 1_000_000, scannedAt: 10_000_000, offset: 100, headLen: 100, head: "h", lines: [] };
+  assert.equal(classifyFile(undefined, { ino: 7, size: 100, mtimeMs: 1_000_000 }), "full");
+  assert.equal(classifyFile(entry, { ino: 7, size: 100, mtimeMs: 1_000_000 }), "unchanged");
+  assert.equal(classifyFile(entry, { ino: 7, size: 100, mtimeMs: 1_000_001 }), "full");
+  assert.equal(classifyFile(entry, { ino: 8, size: 100, mtimeMs: 1_000_000 }), "full");
+  assert.equal(classifyFile(entry, { ino: 7, size: 99, mtimeMs: 1_000_000 }), "full");
+  assert.equal(classifyFile(entry, { ino: 7, size: 150, mtimeMs: 1_000_500 }), "append");
+  assert.equal(classifyFile({ ...entry, scannedAt: 1_000_000 + 500 }, { ino: 7, size: 100, mtimeMs: 1_000_000 }), "full", "racy: scanned within the window of the mtime");
 });
 
 test("the cache file holds positions only, never prompt text", async () => {
@@ -505,7 +615,7 @@ test("when the kept lines hold too few unique prompts, pruned files are read in 
 });
 
 test("pruneLines leaves a cache within the budget untouched", () => {
-  const entry: CacheEntry = { ino: 1, size: 10, mtimeMs: 1, offset: 10, headLen: 10, head: "h", lines: [[0, 5, 1]] };
+  const entry: CacheEntry = { ino: 1, size: 10, mtimeMs: 1, scannedAt: 1, offset: 10, headLen: 10, head: "h", lines: [[0, 5, 1]] };
   const files = new Map([["a", entry]]);
   assert.equal(pruneLines(files), files);
 });
@@ -762,6 +872,7 @@ test("pruneLines keeps the later arrival among equal timestamps", () => {
     ino: 1,
     size: 100,
     mtimeMs: 1,
+    scannedAt: 1,
     offset: 100,
     headLen: 10,
     head: "h",
