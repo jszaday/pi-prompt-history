@@ -1,7 +1,7 @@
 // Per-keystroke search probe (#28). One fresh process per run; prints one JSON line of numbers, never text.
 // usage: node --expose-gc bench/keystroke.ts <sessionsRoot> [passes=7] [tile]
 //   `tile` re-adds the loaded prompts, each with a unique prefix, until the store holds 10,000 (for a small real corpus).
-// A pass types each phrase one character at a time (each prefix is one keystroke, 75 in all) through
+// A pass types each phrase one character at a time (each prefix is one keystroke, 99 in all for the five phrases below) through
 // `foldedFilter` over `store.searchEntriesDescending()`, as the overlay does. The stages are timed by a copy of
 // the filter's loop: match loop, sort, result map; `rows` is the overlay's per-row work for the 10 rows it draws.
 import { performance } from "node:perf_hooks";

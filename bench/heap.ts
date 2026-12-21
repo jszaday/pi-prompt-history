@@ -2,8 +2,8 @@
 // usage: node --expose-gc bench/heap.ts <corpus> <mode> [prompts=10000]
 //   corpus: ascii | multi | worst | real   (real tiles the local pi sessions' prompt lengths and text; numbers only are printed)
 //   mode:   store (PromptHistoryStore: text + folded copy) | plain (same Map/Set/array without the folded copy)
-// Lengths of the synthetic corpora come from bench/synth/profile.json (`worst` is scaled to the local mean of 13.9 k
-// characters, all text two-byte with capitals). Every prompt gets a unique prefix, so none is deduplicated; each text is
+// Lengths of the synthetic corpora come from bench/synth/profile.json (`worst` multiplies them by 1.35, to a mean of
+// about 18.7 k characters, all text two-byte with capitals). Every prompt gets a unique prefix, so none is deduplicated; each text is
 // built as a fresh flat string (JSON.parse), as the loader's decode produces, never a slice of a shared parent.
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
