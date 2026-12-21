@@ -383,11 +383,28 @@ test("random adds in any order match the order the re-sorting store produced, wi
   }
 });
 
-test("record skips a replayed skill block and keeps only the text typed after it (#1)", async () => {
+const SKILL = '<skill name="review" location="/s/SKILL.md">\nsynthetic body\n</skill>';
+
+test("a replayed skill block equals the command as typed, so it is recorded once (#38)", async () => {
   const store = await loadOps([]);
-  store.record('<skill name="review" location="/s/SKILL.md">\nsynthetic body\n</skill>');
-  store.record('<skill name="review" location="/s/SKILL.md">\nsynthetic body\n</skill>\n\nfix it');
-  assert.deepEqual(store.entriesDescending().map((e) => e.text), ["fix it"]);
+  store.record("/skill:review fix it"); // as pi hands it to the editor
+  store.record(SKILL + "\n\nfix it"); // as a resume, fork or tree replays it
+  assert.deepEqual(store.entriesDescending().map((e) => e.text), ["/skill:review fix it"]);
+});
+
+test("a bare skill command is recalled, and its replay adds nothing (#38)", async () => {
+  const store = await loadOps([]);
+  store.record(SKILL);
+  store.record("/skill:review");
+  assert.deepEqual(store.entriesDescending().map((e) => e.text), ["/skill:review"]);
+});
+
+test("negative control: a different skill or different args is a different prompt (#38)", async () => {
+  const store = await loadOps([]);
+  store.record("/skill:review fix it");
+  store.record(SKILL + "\n\nfix that");
+  store.record(SKILL.replace('"review"', '"other"') + "\n\nfix it");
+  assert.deepEqual(store.entriesDescending().map((e) => e.text).sort(), ["/skill:other fix it", "/skill:review fix it", "/skill:review fix that"]);
 });
 
 test("prompts differing only by newlines are distinct (#5)", async () => {

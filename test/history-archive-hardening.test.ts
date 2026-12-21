@@ -103,6 +103,33 @@ test("an archive of an older schema is rebuilt", async () => {
   }
 });
 
+test("an archive of schema 5 holding a pre-#38 skill row is rebuilt, dropping the row (#39)", async () => {
+  const { dir, db } = fixture();
+  session(dir, "a", [rec("current prompt", 1)]);
+  const first = await opened(db);
+  try {
+    await fill(first, dir);
+  } finally {
+    first.close();
+  }
+  // What schema 5 held: a skill block's args alone, and an old newline-joined prompt, filed under the session file.
+  const raw = new DatabaseSync(db);
+  raw.exec("PRAGMA busy_timeout = 5000"); // the first archive's worker may still be closing
+  raw.exec("INSERT INTO prompts(rowid, text) VALUES(1, 'stale args only'), (2, 'stale\nnewline joined')");
+  raw.exec("INSERT INTO rows(id, file, ts) VALUES(1, 1, 1000), (2, 1, 2000)");
+  raw.exec("PRAGMA user_version = 5");
+  raw.close();
+  const archive = await opened(db);
+  try {
+    await fill(archive, dir);
+    assert.deepEqual(hits(archive, "stale"), [], "the old rows are gone");
+    assert.deepEqual(hits(archive, "current").map((h) => h.text), ["current prompt"], "and the files' prompts are archived again");
+    assert.equal(archive.count(), 1);
+  } finally {
+    archive.close();
+  }
+});
+
 test("a replaced session's old text leaves the -wal file too", async () => {
   const { dir, db } = fixture();
   const marker = "rplc" + process.pid + "Qz";

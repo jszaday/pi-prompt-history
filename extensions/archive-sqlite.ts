@@ -14,7 +14,7 @@ export type Sqlite = typeof import("node:sqlite");
 export const ARCHIVE_ENV = "PI_PROMPT_HISTORY_ARCHIVE";
 
 /** Bumped when the schema changes; an archive of any other version is dropped and rebuilt. */
-export const ARCHIVE_SCHEMA_VERSION = 5;
+export const ARCHIVE_SCHEMA_VERSION = 6;
 
 /**
  * Rowids encode time: a prompt's rowid is its whole second since the epoch times this, plus a slot,

@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync, appendFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { after, test } from "node:test";
+import { after, mock, test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import {
   ARCHIVE_ENV,
@@ -15,6 +15,8 @@ import {
   openArchive,
   type PromptArchive,
 } from "../extensions/history-archive.ts";
+import { importSqliteQuietly, openWritable } from "../extensions/archive-sqlite.ts";
+import { ArchiveWriter } from "../extensions/archive-writer.ts";
 import { dedupeKey, MAX_HISTORY } from "../extensions/history-store.ts";
 import { buildStore } from "../extensions/session-history.ts";
 import { collectSessionFiles } from "../extensions/session-loader.ts";
@@ -137,6 +139,30 @@ test("appended, replaced and deleted session files are reflected, with no duplic
     assert.equal(archive.count(), 1);
   } finally {
     archive.close();
+  }
+});
+
+test("a file's record is stamped with the time it was stat-ed, not when its rows were written (#37)", async () => {
+  const { dir, db } = fixture();
+  const file = session(dir, "a", [rec("alpha first", 1)]);
+  const sqlite = await importSqliteQuietly();
+  const writer = new ArchiveWriter(openWritable(sqlite, db, () => {})!);
+  const base = Date.now();
+  let stops = 0;
+  // The clock moves 1 s at each `stop()` poll. The writer polls before it stats the file (second poll) and again before it writes (third), so a stamp taken at write time reads later than one taken at the stat.
+  const clock = mock.method(Date, "now", () => base + 1000 * stops);
+  try {
+    await writer.fill(dir, [file], { stop: () => (stops++, false) });
+  } finally {
+    clock.mock.restore();
+    writer.close();
+  }
+  const check = new DatabaseSync(db, { readOnly: true });
+  try {
+    const row = check.prepare("SELECT written_at FROM files WHERE path = ?").get(file) as { written_at: number };
+    assert.equal(row.written_at, base + 2000, "stamped before the file was read, not when its rows were written");
+  } finally {
+    check.close();
   }
 });
 

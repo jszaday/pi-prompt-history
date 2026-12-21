@@ -34,6 +34,6 @@ Start pi with the extension loaded (`pi -e ./extensions/prompt-history.ts`, or t
 ## Other keys and content
 
 - [ ] Press Ctrl+P. Expect: pi's own model cycling, not history.
-- [ ] Submit `/skill:<name> fix it`, then restart pi and press Up. Expect: `fix it` (a bare `/skill:<name>` is not recalled after a restart), and never the skill's expanded body.
+- [ ] Submit `/skill:<name> fix it`, then restart pi and press Up. Expect: `/skill:<name> fix it`; a bare `/skill:<name>` is recalled as `/skill:<name>`; and never the skill's expanded body.
 - [ ] With Claude Code history present, search a prompt typed there. Expect: it is listed marked `[claude]` and never appears with Up/Down.
 - [ ] In a session that never uses history (no Up/Ctrl+R), check startup time. Expect: no delay (history loads lazily).

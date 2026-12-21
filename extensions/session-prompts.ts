@@ -20,16 +20,23 @@ export function isPelegateEnvelope(text: string): boolean {
 
 /**
  * The skill block pi wraps around a `/skill:` command before it reaches the model; the
- * same pattern as pi's own `parseSkillBlock`. Group 1 is what the user typed after it.
- * A prompt-template expansion carries no marker, so it cannot be told from typed text.
+ * same pattern as pi's own `parseSkillBlock`. Group 1 is the skill's name and group 2
+ * what the user typed after the command. A prompt-template expansion carries no marker,
+ * so it cannot be told from typed text.
  */
-const SKILL_BLOCK = /^<skill name="[^"]+" location="[^"]+">\n[\s\S]*?\n<\/skill>(?:\n\n([\s\S]+))?$/;
+const SKILL_BLOCK = /^<skill name="([^"]+)" location="[^"]+">\n[\s\S]*?\n<\/skill>(?:\n\n([\s\S]+))?$/;
 
-/** The text typed by the user: the message minus a leading skill block (empty when nothing follows it), trimmed. */
+/**
+ * The text the user typed: a leading skill block becomes the command it came from,
+ * `/skill:<name> <args>` (just `/skill:<name>` with no args), which is what pi hands the
+ * editor when the command is typed, so a replayed block matches the typed prompt. Trimmed.
+ */
 export function stripSkillBlock(text: string): string {
   const trimmed = text.trim();
   const match = SKILL_BLOCK.exec(trimmed);
-  return match ? (match[1] ?? "").trim() : trimmed;
+  if (!match) return trimmed;
+  const args = (match[2] ?? "").trim();
+  return args ? "/skill:" + match[1] + " " + args : "/skill:" + match[1];
 }
 
 /** Bytes of `"user"`, the one token every user-role entry holds, whatever the JSON spacing or key order. */
@@ -90,7 +97,7 @@ export function extractText(content: unknown): string {
 /**
  * The prompt a session entry holds, or undefined when the entry is not a
  * prompt the user typed: not a user message, empty, or a pelegate envelope
- * (an agent's message). A skill block is dropped and only the text after it kept. `custom_message` entries are not `message` entries and
+ * (an agent's message). A skill block is read as the `/skill:` command that produced it. `custom_message` entries are not `message` entries and
  * are skipped by the type check.
  */
 export function extractUserPrompt(entry: unknown): { text: string; timestamp: number } | undefined {
