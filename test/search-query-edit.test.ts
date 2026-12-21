@@ -103,7 +103,7 @@ test("a mid-query cursor stays visible after Left presses, and in a query of wid
   assert.ok(row.includes(CURSOR_VIDEO) && row.includes(CURSOR_MARKER), JSON.stringify(row));
 });
 
-test("a chunk of printable input is inserted whole: an emoji, a flag, a paste", async () => {
+test("a chunk of printable input is inserted whole: an emoji, a flag, a multi-grapheme string", async () => {
   for (const chunk of ["😀", FLAG, FAMILY, "héllo wörld 漢字 😀🎉"]) {
     const { send, queryRow } = await overlay();
     send(chunk);
@@ -116,7 +116,7 @@ test("a chunk of printable input is inserted whole: an emoji, a flag, a paste", 
 });
 
 test("a chunk with a control sequence or control character is not inserted", async () => {
-  for (const chunk of ["\x1b[200~paste", "a\x1bb", "ab\n", "a\tb", "a\x00b", "a\x7f", "\x1b[31m", "a\x85b"]) {
+  for (const chunk of ["\x1b[200~paste\x1b[201~" /* TODO(#43): bracketed paste is not handled */, "a\x1bb", "ab\n", "a\tb", "a\x00b", "a\x7f", "\x1b[31m", "a\x85b"]) {
     const { send, queryRow } = await overlay();
     send(chunk);
     assert.ok(!queryRow().includes("a") && !queryRow().includes("paste") && !queryRow().includes("31m"), `${JSON.stringify(chunk)}: ${queryRow()}`);

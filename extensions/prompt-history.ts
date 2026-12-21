@@ -263,8 +263,8 @@ export class HistorySearchComponent implements Focusable {
   private decodePrintable(data: string): string | undefined {
     const kitty = decodeKittyPrintable(data);
     if (kitty !== undefined) return kitty;
-    // A terminal delivers an emoji, or pasted text, as one chunk. Any control character (an escape
-    // sequence, a newline, a tab) rejects the whole chunk.
+    // A terminal delivers an emoji as one chunk. Any control character (an escape sequence, so a
+    // bracketed paste too, a newline, a tab) rejects the whole chunk; paste is tracked in #43.
     if (data.length > 0 && !/[\u0000-\u001f\u007f-\u009f]/.test(data)) return data;
     return undefined;
   }
