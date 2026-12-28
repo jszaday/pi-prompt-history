@@ -4,12 +4,12 @@
  * pi-tui's `fuzzyFilter` calls `toLowerCase()` on every item's text for every
  * keystroke, which dominates the cost of a search over long prompts. This is
  * the same algorithm with the folding moved out: the scoring, the token rules,
- * the swapped letters/digits retry and the stable ordering are copied from
- * pi-tui's `fuzzy.js` (pi-tui 1.10.0), and `test/fold-match.test.ts` pins the
+ * the swapped letters/digits form and the stable ordering are copied from
+ * pi-tui's `fuzzy.js` (pi-tui 1.12.0), and `test/fold-match.test.ts` pins the
  * results to pi-tui's own on a synthetic set. If pi-tui changes its scoring,
  * that test fails and this file follows.
  *
- * Mirrors pi-tui 1.10.0. The peer dependency is "*", so the parity test is the
+ * Mirrors pi-tui 1.12.0. The peer dependency is "*", so the parity test is the
  * guard against drift: it runs against whichever pi-tui is installed.
  *
  * Folding is `String.prototype.toLowerCase()`, exactly what pi-tui uses, not
@@ -60,52 +60,90 @@ function scorePositions(textLower: string, positions: number[]): number {
   return score;
 }
 
-/**
- * The lowest score a contiguous occurrence of `query` can have at the very start of a text, with the word-boundary
- * reward on its first character. An occurrence at `start` scores at least this plus 0.1 * query.length * start, because
- * the later-match penalty is the only term that grows with `start` and the first character's reward is the only
- * term that depends on the text (the others see the query's own characters).
- */
-function contiguousFloor(query: string): number {
-  return scorePositions(query, Array.from({ length: query.length }, (_, k) => k));
+/** pi-tui's anchor: the query's leading run of at least two letters or digits, else the whole query. */
+const ANCHOR = /^(?:[a-z]{2,}|[0-9]{2,})/;
+
+/** One folded query string with everything matching needs, worked out once per query, not per entry. */
+interface PreparedQuery {
+  lower: string;
+  /** Code points, not code units: pi-tui aligns one position per code point. */
+  chars: string[];
+  anchor: string;
+  /** The anchor is the whole query and every character is one code unit, so an occurrence is its own alignment. */
+  verbatim: boolean;
+  floor: number;
 }
 
-function matchQuery(normalizedQuery: string, floor: number, textLower: string): FoldedMatch {
-  if (normalizedQuery.length === 0) {
+/**
+ * A lower bound on the score of any alignment that starts after the first code unit, less the part that grows with the
+ * start: such an alignment scores at least `floor + 0.1 * chars.length * start`.
+ *
+ * Why: position k is at or after `start + k`, so the later-match penalties sum to at least
+ * `0.1 * (chars.length * start + 0 + 1 + ... + (chars.length - 1))`. The first character gains at most the boundary
+ * reward, -10. Character k >= 1 gains most when it ends an unbroken run, -5 * k, plus -10 if the query's character before
+ * it is a boundary; a character after a gap gets at best +2 - 10 = -8, which is worse than -5 * k for k >= 2. For
+ * k = 1 a gap would beat -5, but the alignments searched all start with the anchor, whose first two characters are
+ * adjacent (an astral first character leaves a gap of +2 with no boundary reward, which is worse too). A contiguous
+ * occurrence of an ASCII query at a word boundary scores exactly the bound, so it cannot be raised.
+ */
+function scoreFloor(chars: string[]): number {
+  let floor = chars.length > 0 ? -10 : 0;
+  for (let k = 1; k < chars.length; k++) {
+    floor += 0.1 * k - 5 * k - (BOUNDARY.test(chars[k - 1]!) ? 10 : 0);
+  }
+  return floor;
+}
+
+function prepareQuery(lower: string): PreparedQuery {
+  const chars = Array.from(lower);
+  const anchor = ANCHOR.exec(lower)?.[0] ?? lower;
+  return { lower, chars, anchor, verbatim: anchor === lower && chars.length === lower.length, floor: scoreFloor(chars) };
+}
+
+/** Greedy alignment from `start`: each query character at its first occurrence after the previous one. */
+function alignFrom(chars: string[], textLower: string, start: number, positions: number[]): boolean {
+  let next = start;
+  for (let k = 0; k < chars.length; k++) {
+    const i = textLower.indexOf(chars[k]!, next);
+    if (i === -1) return false;
+    positions[k] = i;
+    next = i + 1;
+  }
+  return true;
+}
+
+/** `below`: a score at or above it is of no use to the caller, so the search need not look for one. */
+function matchQuery(query: PreparedQuery, textLower: string, below = Infinity): FoldedMatch {
+  const { lower, chars, anchor, verbatim, floor } = query;
+  if (lower.length === 0) {
     return { matches: true, score: 0 };
   }
-  if (normalizedQuery.length > textLower.length) {
+  if (lower.length > textLower.length) {
     return { matches: false, score: 0 };
   }
-  // Greedy alignment: each query character at its first occurrence after the previous one.
-  const positions: number[] = [];
-  let lastMatchIndex = -1;
-  for (let queryIndex = 0; queryIndex < normalizedQuery.length; queryIndex++) {
-    const i = textLower.indexOf(normalizedQuery[queryIndex]!, lastMatchIndex + 1);
-    if (i === -1) {
-      return { matches: false, score: 0 };
-    }
-    positions.push(i);
-    lastMatchIndex = i;
+  const positions = new Array<number>(chars.length);
+  if (!alignFrom(chars, textLower, 0, positions)) {
+    return { matches: false, score: 0 };
   }
   let score = scorePositions(textLower, positions);
-  // The greedy alignment can scatter the query over an earlier, unrelated part of the text;
-  // also score every contiguous occurrence and keep the best alignment. An occurrence starting past `reach` scores
-  // more than the best so far by the later-match penalty alone, so the search stops there instead of reading the whole
-  // text (the margin of 1 keeps every occurrence that could tie or win, so scores and order are unchanged).
-  const n = normalizedQuery.length;
-  const reach = () => Math.floor((score + 1 - floor) / (0.1 * n));
-  for (let from = 0; from <= reach(); ) {
-    const end = reach() + n;
-    const start = (end >= textLower.length ? textLower : textLower.slice(0, end)).indexOf(normalizedQuery, from);
+  // The greedy alignment can scatter the query over an earlier, unrelated part of the text, so also align from every
+  // later occurrence of the anchor and keep the best score. An occurrence starting past `reach` cannot score below
+  // the best so far (see `scoreFloor`), so the search stops there instead of reading the whole text. The 1e-6 absorbs
+  // floating-point rounding in the summed penalties.
+  const reach = () => Math.floor((Math.min(score, below) - floor + 1e-6) / (0.1 * chars.length));
+  for (let from = positions[0]! + 1; from <= reach(); ) {
+    const end = reach() + anchor.length;
+    const start = (end >= textLower.length ? textLower : textLower.slice(0, end)).indexOf(anchor, from);
     if (start === -1) break;
-    for (let k = 0; k < positions.length; k++) {
-      positions[k] = start + k;
+    if (verbatim) {
+      for (let k = 0; k < positions.length; k++) positions[k] = start + k;
+    } else if (!alignFrom(chars, textLower, start, positions)) {
+      break; // a later start has even less text left
     }
     score = Math.min(score, scorePositions(textLower, positions));
     from = start + 1;
   }
-  if (normalizedQuery === textLower) {
+  if (lower === textLower) {
     score -= 100;
   }
   return { matches: true, score };
@@ -113,29 +151,25 @@ function matchQuery(normalizedQuery: string, floor: number, textLower: string): 
 
 /** A query token with the folding and the letters/digits swap worked out once per query, not per entry. */
 interface PreparedToken {
-  lower: string;
-  swapped: string;
-  floor: number;
-  swappedFloor: number;
+  primary: PreparedQuery;
+  swapped: PreparedQuery | undefined;
 }
 
 function prepareToken(token: string): PreparedToken {
   const lower = fold(token);
-  const alphaNumeric = lower.match(/^(?<letters>[a-z]+)(?<digits>[0-9]+)$/);
-  const numericAlpha = lower.match(/^(?<digits>[0-9]+)(?<letters>[a-z]+)$/);
-  const swapped = alphaNumeric
-    ? `${alphaNumeric.groups?.digits ?? ""}${alphaNumeric.groups?.letters ?? ""}`
-    : numericAlpha
-      ? `${numericAlpha.groups?.letters ?? ""}${numericAlpha.groups?.digits ?? ""}`
-      : "";
-  return { lower, swapped, floor: contiguousFloor(lower), swappedFloor: contiguousFloor(swapped) };
+  const parts = lower.match(/^([a-z]+)([0-9]+)$/) ?? lower.match(/^([0-9]+)([a-z]+)$/);
+  return { primary: prepareQuery(lower), swapped: parts ? prepareQuery(`${parts[2]}${parts[1]}`) : undefined };
 }
 
 function matchPrepared(token: PreparedToken, textLower: string): FoldedMatch {
-  const primary = matchQuery(token.lower, token.floor, textLower);
-  if (primary.matches || !token.swapped) return primary;
-  const swapped = matchQuery(token.swapped, token.swappedFloor, textLower);
-  return swapped.matches ? { matches: true, score: swapped.score + 5 } : primary;
+  const primary = matchQuery(token.primary, textLower);
+  if (!token.swapped) return primary;
+  // Tried even when the query matches: in a long text it nearly always matches somewhere.
+  // It wins only below `primary.score - 5`.
+  const swapped = matchQuery(token.swapped, textLower, primary.matches ? primary.score - 5 : Infinity);
+  if (!swapped.matches) return primary;
+  const score = swapped.score + 5;
+  return primary.matches && primary.score <= score ? primary : { matches: true, score };
 }
 
 /** pi-tui's `fuzzyMatch(query, text)`, with `folded` being `fold(text)`. */
