@@ -14,6 +14,7 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Fixed
 
+- Ctrl+R ranks matches as the newest pi does again, following pi-tui 1.12.0. A query is also aligned from every later occurrence of its leading run of at least two letters or digits (else the whole query), so `opus55` finds `claude-opus-5-5` after an earlier "anthropic", and a letters-and-digits query is also tried swapped when it already matches, so `55opus` ranks a prompt that says `opus 55` accordingly. The early stop that keeps search fast has a bound that covers these alignments.
 - The search overlay never draws a line wider than its width (it was 3 columns at widths 1-2), and in a narrow overlay (17 columns or fewer) it drops the `(reverse)`/`(forward)` tag so the query cursor stays visible. Fixes #41.
 - In the search overlay, inserting a character that joins the one after it (a regional indicator before a flag) leaves the cursor after the joined cluster, not inside it. Fixes #40.
 - In the search overlay, an emoji or other printable input of more than one code unit arriving as one chunk is now inserted into the query whole; it used to be rejected unless it was a single code unit. Chunks with control characters (escape sequences, newlines, tabs) are still ignored, so a bracketed paste (`ESC[200~…ESC[201~`) and a multi-line paste are not yet handled (#43). Fixes #33.

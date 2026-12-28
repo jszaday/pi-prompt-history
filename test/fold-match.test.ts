@@ -40,7 +40,7 @@ const QUERIES = [
   "src/index", "foo bar", "foo-bar", "x1", "1x", "v2", "2v", "abc123", "123abc", "abc 123", "ab12", "12ab", "a1b2", "42", "7up", "up7",
   "i", "İ", "i̇", "istanbul", "İSTANBUL", "İs", "σ", "Σ", "ς", "οδυσσευς", "ΟΔΥΣΣΕΥΣ", "σίσυφος", "straße", "strasse", "STRASSE", "ß", "ǆ", "ǅ", "Ǆ",
   "école", "ECOLE", "É", "é", "naïve", "NAIVE", "日本", "語", "ｆｕｌｌ", "FULL", "ﬁ", "fi", "😀", "𝐀", "a", "zzzz", "needle", "NEEDLE", "x needle",
-  "opus", "open opus", "  ", "", "/", " / ", "a/ /b",
+  "opus", "open opus", "opus55", "55opus", "claude4", "a😀", "😀😀", "  ", "", "/", " / ", "a/ /b",
 ];
 
 test("fold is String.prototype.toLowerCase, including contextual and length-changing mappings", () => {
@@ -130,31 +130,97 @@ test("foldedMatch equals pi-tui's fuzzyMatch on long texts with the query at var
   assert.ok(late > 20, `the set must put the query late in long texts, saw ${late}`);
 });
 
-// The bound on how far to look for a contiguous occurrence. A scattered alignment ("a", then "b" far on) sets the best
-// score G; a contiguous occurrence at a word boundary starting at `start >= 1` then beats G exactly when
-// floor + 5 * length + 0.1 * length * start < G, so sweeping `start` across that edge makes the result flip from the
-// occurrence's score to G. A bound that stops early by more than its slack returns G for a start that should win.
-// The bound is slack on purpose and by construction: `floor` is the score at start 0, where the first character also
-// counts as a consecutive match (5 more per query character than any later start, hence the `5 * length`), and the
-// shipped margin adds 1 to that. So the search reaches 50 + 10 / length starts (5 * length + 1 in score) past the last winner, and no
-// result can tell the shipped bound from one tightened by less than that (a margin of 0, stopping at rather than after
-// the last start, a window one character short, any margin down to about -5 * length): those are equivalent mutants, not gaps in this test. Margins of -10 or lower are caught by the parity tests, and of -20 or lower by this one too.
-test("foldedMatch finds a contiguous occurrence that wins by the smallest margin, at the edge of the search bound", () => {
-  for (const q of ["ab", "abc", "abcd"]) {
-    const scattered = "a" + "x".repeat(30) + q[1] + "x" + q.slice(2);
+// The anchor alignments and the swapped letters/digits form on a small alphabet, where repeated anchors, ties and
+// gapped alignments that beat contiguous ones are common. Texts run to thousands of characters.
+test("foldedMatch and foldedFilter equal pi-tui's on generated texts and queries with repeated anchors", () => {
+  const atoms = ["a", "a", "b", "b", "1", "2", " ", " ", "-", "_", ".", "/", ":", "x", "x", "x", "é", "İ", "Σ", "😀", "𝐀", "ab", "ab1", "12", "A"];
+  const run = (n: number) => Array.from({ length: n }, () => pick(atoms)).join("");
+  const generated = Array.from({ length: 150 }, () => {
+    const motif = run(2 + Math.floor(rand() * 5));
+    const parts: string[] = [];
+    for (let k = Math.floor(rand() * 12); k >= 0; k--) {
+      parts.push(pick([motif, motif.slice(0, 2), ""]), rand() < 0.5 ? "x".repeat(Math.floor(rand() * 400)) : run(Math.floor(rand() * 60)));
+    }
+    const text = parts.join("");
+    return { text, folded: fold(text) };
+  });
+  const queries = ["ab", "ab1", "ab12", "1ab", "12ab", "a1", "1a", "ab-1", "ab x", "a-b", "-ab", "xx", "xxa", "éa", "a😀", "😀a", "😀😀", "𝐀ab", "aa", "aaa", "abab"];
+  for (let i = 0; i < 150; i++) {
+    // A query cut from a text, contiguous or with characters skipped, so that it matches somewhere.
+    const chars = Array.from(pick(generated).text);
+    let at = Math.floor(rand() * chars.length);
+    let q = "";
+    for (let n = 1 + Math.floor(rand() * 7); n > 0 && at < chars.length; n--) {
+      q += chars[at]!;
+      at += rand() < 0.7 ? 1 : 1 + Math.floor(rand() * 30);
+    }
+    queries.push(q);
+  }
+  let matched = 0;
+  for (const q of queries) {
+    for (const { text, folded } of generated) {
+      const want = fuzzyMatch(q, text);
+      assert.deepEqual(foldedMatch(q, folded), want, `query ${JSON.stringify(q)} on ${JSON.stringify(text.slice(0, 80))}`);
+      if (want.matches) matched++;
+    }
+    const want = fuzzyFilter(generated, q, (item) => item.text);
+    const got = foldedFilter(generated, q);
+    assert.equal(got.length, want.length, `count for ${JSON.stringify(q)}`);
+    want.forEach((item, i) => assert.equal(got[i], item, `position ${i} for ${JSON.stringify(q)}`));
+  }
+  assert.ok(matched > 5000, `the set must exercise matches, saw ${matched}`);
+});
+
+// The bound on how far to look for a better alignment. A scattered alignment sets the best score G; a contiguous
+// occurrence at a word boundary further on scores the bound exactly, so it wins up to the last start the search may
+// read. Sweeping the start across that edge makes the result flip from the occurrence's score to G, and a search that
+// stops even one start early returns G for the last winner.
+test("foldedMatch finds an occurrence that wins by the smallest margin, at the edge of the search bound", () => {
+  for (const q of ["ab", "abc", "abcd", "abcdefgh", "ab1", "abc-d", "opus55", "a-b"]) {
+    const scattered = Array.from(q).join("x".repeat(12));
     const G = fuzzyMatch(q, scattered).score;
-    const floor = fuzzyMatch(q, q).score + 100; // an occurrence at the very start of a text, with the boundary reward
-    const edge = Math.floor((G - floor - 5 * q.length) / (0.1 * q.length));
-    let winners = 0;
+    // The occurrence's score is `base + 0.1 * q.length * start`.
+    const base = fuzzyMatch(q, " " + q).score - 0.1 * q.length;
+    const edge = Math.floor((G - base) / (0.1 * q.length));
+    let lastWinner = 0;
     let losers = 0;
-    for (let start = edge - 40; start <= edge + 10; start++) {
+    for (let start = Math.max(scattered.length + 1, edge - 30); start <= edge + 10; start++) {
       const text = scattered + "x".repeat(start - scattered.length - 1) + " " + q;
-      assert.equal(text.indexOf(" " + q) + 1, start);
       const want = fuzzyMatch(q, text);
       assert.deepEqual(foldedMatch(q, fold(text)), want, `query ${q} with an occurrence at ${start} (edge ${edge})`);
-      if (want.score < G) winners++;
+      if (want.score < G) lastWinner = start;
       else losers++;
     }
-    assert.ok(winners >= 20 && losers >= 1, `the sweep must cross the edge for ${q}: ${winners} winners, ${losers} losers`);
+    assert.ok(lastWinner >= edge - 1 && losers >= 1, `the sweep must cross the edge for ${q}: last winner ${lastWinner}, edge ${edge}`);
+  }
+});
+
+// The same edge for the swapped form, whose search is also cut off at the score it must beat (the typed query's, less 5).
+test("foldedMatch finds a swapped occurrence that wins by the smallest margin over the query as typed", () => {
+  for (const [q, swapped] of [["opus55", "55opus"], ["55opus", "opus55"], ["ab12", "12ab"], ["1a", "a1"]] as const) {
+    const scattered = Array.from(q).join("x".repeat(12));
+    const typed = fuzzyMatch(q, scattered).score;
+    const base = fuzzyMatch(swapped, " " + swapped).score - 0.1 * q.length + 5;
+    const edge = Math.floor((typed - base) / (0.1 * q.length));
+    let lastWinner = 0;
+    let losers = 0;
+    for (let start = Math.max(scattered.length + 1, edge - 30); start <= edge + 10; start++) {
+      const text = scattered + "x".repeat(start - scattered.length - 1) + " " + swapped;
+      const want = fuzzyMatch(q, text);
+      assert.deepEqual(foldedMatch(q, fold(text)), want, `query ${q} with ${swapped} at ${start} (edge ${edge})`);
+      if (want.score < typed) lastWinner = start;
+      else losers++;
+    }
+    assert.ok(lastWinner >= edge - 1 && losers >= 1, `the sweep must cross the edge for ${q}: last winner ${lastWinner}, edge ${edge}`);
+  }
+});
+
+test("foldedMatch takes pi-tui's anchor alignments and the swapped form of a query that already matches", () => {
+  for (const [q, text] of [
+    ["opus55", "anthropic anthropic/claude-opus-5-5"],
+    ["55opus", "the sonnet-5-5 notes on opus 55"],
+    ["opus55", "55 open pull requests use sonnet 5 and opus5"],
+  ] as const) {
+    assert.deepEqual(foldedMatch(q, fold(text)), fuzzyMatch(q, text), `query ${q} on ${text}`);
   }
 });
